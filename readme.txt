@@ -2,7 +2,7 @@
 Contributors: facebook
 Tags: Facebook, Meta, Conversions API, Pixel, Meta Ads
 Requires at least: 5.7
-Tested up to: 7.0.2
+Tested up to: 7.2
 Requires PHP: 7.4
 Stable tag: 5.2.2
 License: GPLv2
@@ -52,10 +52,20 @@ Of course! This plugin is open sourced on the Facebook Incubator GitHub. You can
 
 == Changelog ==
 
-= 5.2.2 - 2026-07-23 =
-* Fix - Fix WooCommerce/YITH subscription fatal on missing products/cart items and add regression tests by @ukilla in #150
-* Dev - Fix missing Copyright notice in local-config-sample.php by @vahidkay-meta in #173
-* Fix - Harden admin notice dismiss control and resolve Plugin Check findings by @vahidkay-meta in #174
+= 5.3.0 - 2026-12-14 =
+* Fix - Normalize array input wpforms by @ukilla in #172
+* Dev - Release workflow fixes: changelog gen, auto-build, set-stable-tag lookup, build/ packaging by @vahidkay-meta in #175
+* Dev - Refactor: clean up signals <-> plugin integration intersection by @vahidkay-meta in #171
+* Dev - Convert Contact Form 7 to injected-Signals instance with synchronous CAPI send by @vahidkay-meta in #168
+* Dev - Add missing GPLv2 copyright headers to project source files by @vahidkay-meta in #177
+* Dev - Add Playwright E2E tests for Pixel/CAPI event flows by @vahidkay-meta in #167
+* Fix - Respect signal hold in visitor CAPI paths by @vahidkay-meta in #180
+* Add - Add CookieYes & Complianz Signals guides and handle delayed Pixel loading by @iodic in #183
+* Tweak - Clarify custom-event support scope in the WordPress CookieYes and Complianz guides by @iodic in #188
+* Fix - Fix withdrawal during release by @ukilla in #184
+* Add - Tag pixel agent with _c when the page is served from cache by @vahidkay-meta in #178
+* Dev - Post each PR build link as a new comment by @vahidkay-meta in #189
+* Dev - Fix Prepare New Release failing to start and Chrome 159 E2E failure by @vahidkay-meta in #207
 
 [See changelog for all versions](https://raw.githubusercontent.com/facebookincubator/Facebook-Pixel-for-Wordpress/refs/heads/main/changelog.txt).
 
