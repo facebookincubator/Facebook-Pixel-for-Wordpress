@@ -321,6 +321,11 @@ jobs:
   # Also build inline as part of this run for immediate artifact availability.
   build-and-upload:
     needs: prepare-release
+    # A called workflow can't request more than its caller grants. Match what
+    # build-and-upload.yml declares, otherwise the whole run fails to start.
+    permissions:
+      contents: read
+      pull-requests: write
     uses: ./.github/workflows/build-and-upload.yml
     with:
       ref: refs/heads/release/${{ needs.prepare-release.outputs.version }}

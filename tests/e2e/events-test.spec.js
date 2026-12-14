@@ -936,65 +936,53 @@ test('AddToCart - Isolated Execution (with JS errors from other plugins)', async
 // -----------------------------------------------------------------------------
 // Privacy Sandbox
 // -----------------------------------------------------------------------------
-function getMajorBrowserVersion(versionString) {
-  const match = String(versionString || '').match(/^(\d+)/);
-  return match ? parseInt(match[1], 10) : NaN;
+// Topics and Protected Audience have been retired from current Chrome, and the
+// plugin calls neither. Test that its event delivery doesn't depend on them,
+// whether the browser drops an API entirely or keeps a stub that rejects,
+// instead of asserting that the browser still implements them.
+const RETIRED_PRIVACY_SANDBOX_APIS = [
+  { label: 'Topics API', prototype: 'Document', methods: ['browsingTopics'] },
+  {
+    label: 'Protected Audience API',
+    prototype: 'Navigator',
+    methods: ['joinAdInterestGroup', 'leaveAdInterestGroup', 'runAdAuction'],
+  },
+];
+
+for (const api of RETIRED_PRIVACY_SANDBOX_APIS) {
+  for (const state of ['unavailable', 'removed']) {
+    test(`Privacy Sandbox - PageView with ${api.label} ${state}`, async ({ page }, testInfo) => {
+      test.skip(!testInfo.project.name.includes('privacy-sandbox'), 'Privacy Sandbox test only runs on privacy-sandbox project');
+
+      await page.addInitScript(({ prototype, methods, removed }) => {
+        for (const method of methods) {
+          Object.defineProperty(window[prototype].prototype, method, {
+            configurable: true,
+            value: removed
+              ? () => Promise.reject(new DOMException(
+                `${method}() is deprecated and has been removed.`,
+                'NotSupportedError'
+              ))
+              : undefined,
+          });
+        }
+      }, { prototype: api.prototype, methods: api.methods, removed: state === 'removed' });
+
+      const { testId, pixelCapture } = await TestSetup.init(page, 'PageView', testInfo);
+      const eventPromise = pixelCapture.waitForEvent();
+      await page.goto('/');
+      await TestSetup.waitForPageReady(page);
+      await eventPromise;
+
+      const validator = new EventValidator(testId);
+      await validator.checkDebugLog();
+      const result = await validator.validate('PageView', page);
+
+      TestSetup.logResult(`PageView (${api.label} ${state})`, result);
+      expect(result.passed).toBe(true);
+    });
+  }
 }
-
-// Topics has been retired in current Chrome. Test the plugin's event delivery
-// without that API instead of asserting that the browser still implements it.
-for (const topicsState of ['unavailable', 'removed']) {
-  test(`Privacy Sandbox - PageView with Topics API ${topicsState}`, async ({ page }, testInfo) => {
-    test.skip(!testInfo.project.name.includes('privacy-sandbox'), 'Privacy Sandbox test only runs on privacy-sandbox project');
-
-    await page.addInitScript((state) => {
-      Object.defineProperty(Document.prototype, 'browsingTopics', {
-        configurable: true,
-        value: state === 'unavailable'
-          ? undefined
-          : () => Promise.reject(new DOMException(
-            'document.browsingTopics() is deprecated and has been removed.',
-            'NotSupportedError'
-          )),
-      });
-    }, topicsState);
-
-    const { testId, pixelCapture } = await TestSetup.init(page, 'PageView', testInfo);
-    const eventPromise = pixelCapture.waitForEvent();
-    await page.goto('/');
-    await TestSetup.waitForPageReady(page);
-    await eventPromise;
-
-    const validator = new EventValidator(testId);
-    await validator.checkDebugLog();
-    const result = await validator.validate('PageView', page);
-
-    TestSetup.logResult(`PageView (Topics API ${topicsState})`, result);
-    expect(result.passed).toBe(true);
-  });
-}
-
-test('Privacy Sandbox - Protected Audience API shape in Chromium', async ({ page, browser }) => {
-  test.skip(!test.info().project.name.includes('privacy-sandbox'), 'Privacy Sandbox test only runs on privacy-sandbox project');
-  const chromiumMajor = getMajorBrowserVersion(browser.version());
-  test.skip(Number.isNaN(chromiumMajor) || chromiumMajor < 115, `Privacy Sandbox requires Chrome/Chromium >= 115 (detected ${browser.version()})`);
-
-  await page.goto('/');
-  await TestSetup.waitForPageReady(page);
-
-  const apiShape = await page.evaluate(() => ({
-    hasNavigator: typeof navigator !== 'undefined',
-    hasJoinAdInterestGroup: typeof navigator?.joinAdInterestGroup === 'function',
-    hasRunAdAuction: typeof navigator?.runAdAuction === 'function',
-    hasLeaveAdInterestGroup: typeof navigator?.leaveAdInterestGroup === 'function',
-  }));
-
-  const hasAnyProtectedAudienceApi =
-    apiShape.hasJoinAdInterestGroup || apiShape.hasRunAdAuction || apiShape.hasLeaveAdInterestGroup;
-
-  expect(apiShape.hasNavigator).toBe(true);
-  expect(hasAnyProtectedAudienceApi).toBe(true);
-});
 
 // ---------------------------------------------------------------------------
 // Pages served from a full-page cache
