@@ -366,6 +366,53 @@ final class FacebookWordpressWooCommerceTest extends FacebookWordpressTestBase {
     }
 
     /**
+     * A held Purchase stays eligible until consent release acknowledges it.
+     *
+     * @return void
+     */
+    public function testHeldPurchaseIsMarkedOnlyAfterRelease() {
+        self::mockIsInternalUser( false );
+        self::mockFacebookWordpressOptions();
+        $this->mock_woocommerce_store();
+        $this->mock_wp_functions();
+        \WP_Mock::userFunction( 'wp_doing_ajax', array( 'return' => false ) );
+        \WP_Mock::onFilter( 'facebook_signals_held' )->with( false )->reply( true );
+        define( 'DONOTCACHEPAGE', true );
+
+        $pending = array();
+        \WP_Mock::userFunction( 'set_transient', array( 'return' => function ( $key, $value ) use ( &$pending ) {
+            $pending[ $key ] = $value;
+            return true;
+        } ) );
+        \WP_Mock::userFunction( 'get_transient', array( 'return' => function ( $key ) use ( &$pending ) {
+            return $pending[ $key ] ?? false;
+        } ) );
+        \WP_Mock::userFunction( 'delete_transient', array( 'return' => function ( $key ) use ( &$pending ) {
+            unset( $pending[ $key ] );
+            return true;
+        } ) );
+        $signals = \Mockery::mock( \FacebookPixelPlugin\Core\FacebookTrackingFacade::class )->makePartial();
+        $signals->shouldReceive( 'track_server_event' )->twice()->andReturn( null );
+        $signals->shouldReceive( 'track_inline_browser_event' )->twice()->andReturnUsing( function ( $event ) {
+            $this->enqueued_events[] = $event;
+        } );
+        $integration = new FacebookWordpressWooCommerce( $signals );
+
+        $integration->track_purchase_event( 1 );
+        $integration->track_purchase_event( 1 );
+        $this->assertCount( 2, $this->enqueued_events );
+        $id = $this->enqueued_events[0]->getEventId();
+        $this->assertSame( $id, $this->enqueued_events[1]->getEventId() );
+        $this->assertSame( array( 'fbpix_pending_' . $id => 1 ), $pending );
+
+        $integration->mark_released_purchase_event( $id );
+        $integration->track_purchase_event( 1 );
+        $integration->track_payment_complete_event( 1 );
+        $this->assertCount( 2, $this->enqueued_events );
+        $this->assertEmpty( $pending );
+    }
+
+    /**
      * Tests that track_purchase_event() skips order items whose product cannot be
      * resolved (wc_get_product() returns false) instead of failing.
      *

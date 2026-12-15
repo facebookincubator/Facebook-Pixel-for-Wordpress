@@ -25,6 +25,7 @@ defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
 use FacebookPixelPlugin\Core\FacebookPluginUtils;
 use FacebookPixelPlugin\Core\FacebookSignalState;
+use FacebookPixelPlugin\Core\ReleaseSignalsAjax;
 use FacebookPixelPlugin\Utils\ThirdPartyIntegrationsUtil;
 use FacebookPixelPlugin\Utils\WordPressUtils;
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Content;
@@ -42,8 +43,11 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
     const FB_ID_PREFIX         = 'wc_post_id_';
     const AJAX_PIXEL_CONTAINER = 'fb-pxl-ajax-code';
 
-    private const PURCHASE_PIXEL_META = '_fbpix_purchase_pixel_queued';
-    private const PURCHASE_CAPI_META  = '_fbpix_purchase_capi_sent';
+    private const PURCHASE_PIXEL_META   = '_fbpix_purchase_pixel_queued';
+    private const PURCHASE_CAPI_META    = '_fbpix_purchase_capi_sent';
+    private const PURCHASE_EVENT_PREFIX = 'wc_purchase_';
+    private const PENDING_PURCHASE_KEY  = 'fbpix_pending_';
+
     /**
      * Registers the WordPress action hooks used to track WooCommerce events
      * (initiate checkout, add to cart, purchase and view content). Tracking is
@@ -92,6 +96,7 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
             array( $this, 'track_payment_complete_event' ),
             40
         );
+        add_action( 'facebook_pixel_released_event_sent', array( $this, 'mark_released_purchase_event' ) );
 
         add_action(
             'woocommerce_after_single_product',
@@ -167,10 +172,15 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
         }
 
         $event = $this->generate_event( 'Purchase', $this->get_purchase_event_data( $order ), false );
-        $id    = 'wc_purchase_' . hash( 'sha256', $order_id . ':' . $order->get_order_key() );
+        $id    = self::get_purchase_event_id( $order_id, $order );
         $event->setEventId( $id );
 
-        $held   = FacebookSignalState::should_suppress_frontend_send();
+        $held = FacebookSignalState::should_suppress_frontend_send();
+        if ( $held && $send_browser && $send_capi && ! WordPressUtils::is_cacheable_response() ) {
+            // Match consent-release receipts to a real order without trusting
+            // an order ID supplied by the public AJAX client.
+            set_transient( self::PENDING_PURCHASE_KEY . $id, (int) $order_id, ReleaseSignalsAjax::MAX_EVENT_AGE );
+        }
         $result = $this->deliver(
             $event,
             $send_browser ? self::BROWSER_INLINE : self::BROWSER_NONE,
@@ -192,6 +202,45 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
             // WooCommerce CRUD works with both HPOS and legacy order storage.
             $order->save_meta_data();
         }
+    }
+
+    /**
+     * Derives an opaque, order-specific ID for all delivery paths.
+     *
+     * @param int       $order_id The WooCommerce order ID.
+     * @param \WC_Order $order    The WooCommerce order.
+     * @return string
+     */
+    private static function get_purchase_event_id( $order_id, $order ) {
+        return self::PURCHASE_EVENT_PREFIX . hash( 'sha256', (int) $order_id . ':' . $order->get_order_key() );
+    }
+
+    /**
+     * Records a held Purchase after CAPI acknowledges it during release.
+     *
+     * @param string $event_id The acknowledged event ID.
+     * @return void
+     */
+    public function mark_released_purchase_event( $event_id ) {
+        if ( 0 !== strpos( $event_id, self::PURCHASE_EVENT_PREFIX ) ) {
+            return;
+        }
+        $key      = self::PENDING_PURCHASE_KEY . $event_id;
+        $order_id = (int) get_transient( $key );
+        if ( ! $order_id ) {
+            return;
+        }
+        $order = WooCommerceIntegrationHelper::get_order( $order_id );
+        if ( ! $order || ! hash_equals( self::get_purchase_event_id( $order_id, $order ), $event_id ) ) {
+            return;
+        }
+
+        // CAPI was acknowledged and the release response will replay the
+        // paired browser event. Skip both channels on future receipt loads.
+        $order->update_meta_data( self::PURCHASE_CAPI_META, 'yes' );
+        $order->update_meta_data( self::PURCHASE_PIXEL_META, 'yes' );
+        $order->save_meta_data();
+        delete_transient( $key );
     }
 
     /**

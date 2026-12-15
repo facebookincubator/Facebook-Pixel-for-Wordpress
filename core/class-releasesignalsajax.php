@@ -183,6 +183,14 @@ class ReleaseSignalsAjax {
             $this->record_rate_limit_usage( count( $events_to_send ) );
             $result         = $this->capi->send( $events_to_send, Capi::CAPI_SYNC );
             $sent_event_ids = self::acknowledged_event_ids( $events_to_send, $result );
+            foreach ( $sent_event_ids as $sent_event_id ) {
+                /**
+                 * Fires when CAPI acknowledges a queued event after consent.
+                 *
+                 * @param string $sent_event_id The event ID acknowledged by CAPI.
+                 */
+                do_action( 'facebook_pixel_released_event_sent', $sent_event_id );
+            }
         }
 
         // Return fresh user_info so JS can initialise fbq with correct AAM data

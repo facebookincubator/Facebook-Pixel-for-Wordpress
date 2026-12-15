@@ -60,6 +60,9 @@ final class FacebookTrackingFacadeTest extends FacebookWordpressTestBase {
     public static function providePageRequests() {
         return array(
             'WP Rocket warmup'  => array( 'GET', array( 'HTTP_USER_AGENT' => 'WP Rocket/Preload' ), false ),
+            'WP loopback'       => array( 'GET', array( 'HTTP_USER_AGENT' => 'WordPress/7.0; https://example.com' ), false ),
+            'anonymous warmup'  => array( 'GET', array(), false ),
+            'navigation no UA'  => array( 'GET', array( 'HTTP_SEC_FETCH_MODE' => 'navigate' ), true ),
             'LiteSpeed crawler' => array( 'HEAD', array( 'HTTP_USER_AGENT' => 'LiteSpeed Cache Crawler' ), false ),
             'prefetch header'   => array( 'GET', array( 'HTTP_SEC_PURPOSE' => 'prefetch;prerender' ), false ),
             'cookieless guest'  => array( 'GET', array( 'HTTP_USER_AGENT' => 'Mozilla/5.0' ), true ),

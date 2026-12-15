@@ -195,6 +195,20 @@ final class WordPressUtilsTest extends FacebookWordpressTestBase {
   }
 
   /**
+   * The HTML response to a regular form submission is not a cacheable page.
+   *
+   * @return void
+   */
+  public function testIsCacheableResponseForGuestFormPost() {
+    \WP_Mock::userFunction( 'wp_doing_ajax', array( 'return' => false ) );
+    \WP_Mock::userFunction( 'wp_unslash', array( 'return_arg' => 0 ) );
+    \WP_Mock::userFunction( 'sanitize_text_field', array( 'return_arg' => 0 ) );
+    $_SERVER['REQUEST_METHOD'] = 'POST';
+
+    $this->assertFalse( WordPressUtils::is_cacheable_response() );
+  }
+
+  /**
    * A page that asks caches to skip it, as WooCommerce does for the cart,
    * checkout and account pages, is never shared either.
    *

@@ -321,7 +321,9 @@ window.FacebookSignal = window.FacebookSignal || {
 
     var idToMark = originalId || eventData.event_id;
     if (idToMark) {
-      this._rememberEventId(idToMark, !shared && !!originalId);
+      // Held events have not fired. Keep the same-page guard, but allow a
+      // private page with a stable id to requeue after a reload before consent.
+      this._rememberEventId(idToMark, false);
     }
   },
 
@@ -681,6 +683,9 @@ window.FacebookSignal = window.FacebookSignal || {
     // after fbq loads initializes the Pixel and flushes them.
     for (var i = 0; i < this._queue.length; i++) {
       var queuedEvent = this._queue[i];
+      if (queuedEvent.cacheable === false && queuedEvent.event_id) {
+        this._rememberEventId(queuedEvent.event_id, true);
+      }
       var trackMethod =
         queuedEvent.method || (queuedEvent.is_custom ? 'trackCustom' : 'track');
       this._fireOrQueuePixelEvent(
