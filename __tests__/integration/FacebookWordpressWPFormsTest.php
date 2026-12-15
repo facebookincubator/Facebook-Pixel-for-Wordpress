@@ -403,6 +403,64 @@ final class FacebookWordpressWPFormsTest extends FacebookWordpressTestBase {
     }
 
     /**
+     * Name and address groups fill missing Lead keys without replacing
+     * earlier matches. Saved mappings can still select a later group.
+     *
+     * @return void
+     */
+    public function testDefaultDetectionKeepsFirstMatchPerLeadKey() {
+        $entry = array(
+            'fields' => array(
+                1  => array( 'first' => 'Alex', 'last' => '' ),
+                2  => 'Taylor Martin',
+                3  => array( 'first' => 'Jordan', 'last' => 'Smith' ),
+                4  => 'first@example.test',
+                5  => 'second@example.test',
+                6  => '1111111',
+                7  => '2222222',
+                8  => 'Springfield',
+                9  => array( 'city' => 'Columbus', 'state' => '', 'postal' => '45401' ),
+                10 => array( 'city' => 'Seattle', 'state' => 'WA', 'postal' => '98101', 'country' => 'US' ),
+            ),
+        );
+        $form_data = array(
+            'id'     => '123',
+            'fields' => array(
+                1  => array( 'type' => 'name', 'format' => 'first-last' ),
+                2  => array( 'type' => 'name', 'format' => 'simple' ),
+                3  => array( 'type' => 'name', 'format' => 'first-last' ),
+                4  => array( 'type' => 'email' ),
+                5  => array( 'type' => 'email' ),
+                6  => array( 'type' => 'text', 'label' => 'Mobile' ),
+                7  => array( 'type' => 'phone' ),
+                8  => array( 'type' => 'text', 'label' => 'Town' ),
+                9  => array( 'type' => 'address' ),
+                10 => array( 'type' => 'address' ),
+            ),
+        );
+
+        $this->assertSame(
+            array(
+                'first_name' => 'Alex',
+                'last_name'  => 'Martin',
+                'email'      => 'first@example.test',
+                'phone'      => '1111111',
+                'city'       => 'Springfield',
+                'zip'        => '45401',
+                'state'      => 'WA',
+                'country'    => 'US',
+            ),
+            $this->make_integration()->extract_lead_data( $entry, $form_data )
+        );
+
+        $this->assertSame(
+            array( 'first_name' => 'Jordan', 'last_name' => 'Smith', 'email' => 'second@example.test' ),
+            $this->make_mapped_integration( array( '3' => 'full_name', '5' => 'email' ) )
+                ->extract_lead_data( $entry, $form_data )
+        );
+    }
+
+    /**
      * Builds the integration with $mappings saved for the mock form (id 123).
      *
      * @param array $mappings Field id => target.

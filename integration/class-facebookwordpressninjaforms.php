@@ -36,6 +36,9 @@ class FacebookWordpressNinjaForms extends TrackableLeadFormIntegrationBase {
     const PLUGIN_FILE      = 'ninja-forms/ninja-forms.php';
     const INTEGRATION_NAME = 'ninja-forms';
 
+    /** Whether automatic detection keeps the first match. */
+    protected const FIRST_AUTO_MATCH_WINS = true;
+
     const AJAX_PIXEL_CONTAINER = 'ninja_forms_pxl_container';
 
     /**
@@ -222,31 +225,31 @@ class FacebookWordpressNinjaForms extends TrackableLeadFormIntegrationBase {
         foreach ( $form_param_iterator as $form_data ) {
             $name  = $form_data['name'];
             $value = $form_data['value'];
+            if ( array() === $value || ( is_scalar( $value ) && '' === trim( (string) $value ) ) ) {
+                continue;
+            }
+
+            // Keep earlier matches, including individual parts of a full name.
             if ( StringUtils::starts_with( $name, 'email' ) ) {
-                $result['email'] = $value;
+                $result += array( 'email' => $value );
             } elseif ( StringUtils::starts_with( $name, 'name' ) ) {
-                $val = StringUtils::split_name( $value );
-                if ( empty( $val ) ) {
-                    continue;
-                }
-                $result['first_name'] = $val[0];
-                $result['last_name']  = $val[1];
+                $result += $this->expand_compound_lead_param( 'full_name', $value );
             } elseif ( StringUtils::starts_with( $name, 'firstname' ) ) {
-                $result['first_name'] = $value;
+                $result += array( 'first_name' => $value );
             } elseif ( StringUtils::starts_with( $name, 'lastname' ) ) {
-                $result['last_name'] = $value;
+                $result += array( 'last_name' => $value );
             } elseif ( StringUtils::starts_with( $name, 'phone' ) ) {
-                $result['phone'] = $value;
+                $result += array( 'phone' => $value );
             } elseif ( StringUtils::starts_with( $name, 'city' ) ) {
-                $result['city'] = $value;
+                $result += array( 'city' => $value );
             } elseif ( StringUtils::starts_with( $name, 'zip' ) ) {
-                $result['zip'] = $value;
+                $result += array( 'zip' => $value );
             } elseif ( StringUtils::starts_with( $name, 'liststate' ) ) {
-                $result['state'] = $value;
+                $result += array( 'state' => $value );
             } elseif ( StringUtils::starts_with( $name, 'listcountry' ) ) {
-                $result['country'] = $value;
+                $result += array( 'country' => $value );
             } elseif ( StringUtils::starts_with( $name, 'gender' ) ) {
-                $result['gender'] = $value;
+                $result += array( 'gender' => $value );
             }
         }
         return $result;

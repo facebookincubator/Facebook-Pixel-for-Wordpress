@@ -37,6 +37,9 @@ class FacebookWordpressWPForms extends TrackableLeadFormIntegrationBase {
     const PRO_PLUGIN_FILE  = 'wpforms/wpforms.php';
     const INTEGRATION_NAME = 'wpforms-lite';
 
+    /** Whether automatic detection keeps the first match. */
+    protected const FIRST_AUTO_MATCH_WINS = true;
+
     const AJAX_PIXEL_CONTAINER = 'wp_form_pxl_container';
     /**
      * Initialize the integration.
@@ -258,36 +261,34 @@ class FacebookWordpressWPForms extends TrackableLeadFormIntegrationBase {
             $value  = $param['value'];
             $scheme = $param['scheme'];
 
-            if ( 'name' === $type ) {
-                // Every name format (simple, first-last, first-middle-last) is
-                // split as a full_name mapping splits it, so the mapping screen's
-                // suggestion matches what is sent.
-                $result = array_merge( $result, $this->expand_compound_lead_param( 'full_name', $value ) );
-            } elseif ( 'email' === $type ) {
-                $result['email'] = $value;
-            } elseif ( 'phone' === $type ) {
-                if ( ! empty( $value ) ) {
-                    $result['phone'] = $value;
-                }
-            } elseif ( 'address' === $type ) {
-                if ( ! empty( $value ) ) {
-                    $address_inputs = $this->get_address_param_breakdown( $value );
-                    $result         = array_merge( $result, $address_inputs );
-                    if ( ! isset( $result['country'] ) && ! empty( $scheme ) && 2 === strlen( $scheme ) ) {
-                        $result['country'] = strtoupper( $scheme );
-                    }
-                }
-            } elseif ( in_array( $name, array( 'city', 'town' ), true ) && ! empty( $value ) ) {
-                $result['city'] = $value;
-            } elseif ( in_array( $name, array( 'state', 'province', 'region', 'county' ), true ) && ! empty( $value ) ) {
-                $result['state'] = $value;
-            } elseif ( in_array( $name, array( 'zip', 'postal', 'postcode', 'zip code' ), true ) && ! empty( $value ) ) {
-                $result['zip'] = $value;
-            } elseif ( in_array( $name, array( 'country', 'country/region' ), true ) && ! empty( $value ) ) {
-                $result['country'] = $value;
+            if ( is_string( $value ) && '' === trim( $value ) ) {
+                continue;
             }
-            if ( ! empty( $name ) && in_array( $name, array( 'phone', 'tel', 'telephone', 'mobile' ), true ) ) {
-                $result['phone'] = $value;
+
+            // Keep earlier matches, but let later fields fill missing name or
+            // address parts.
+            if ( 'name' === $type ) {
+                $result += $this->expand_compound_lead_param( 'full_name', $value );
+            } elseif ( 'email' === $type ) {
+                $result += array( 'email' => $value );
+            } elseif ( 'phone' === $type ) {
+                $result += array( 'phone' => $value );
+            } elseif ( 'address' === $type ) {
+                $result += $this->get_address_param_breakdown( $value );
+                if ( ! isset( $result['country'] ) && ! empty( $scheme ) && 2 === strlen( $scheme ) ) {
+                    $result['country'] = strtoupper( $scheme );
+                }
+            } elseif ( in_array( $name, array( 'city', 'town' ), true ) ) {
+                $result += array( 'city' => $value );
+            } elseif ( in_array( $name, array( 'state', 'province', 'region', 'county' ), true ) ) {
+                $result += array( 'state' => $value );
+            } elseif ( in_array( $name, array( 'zip', 'postal', 'postcode', 'zip code' ), true ) ) {
+                $result += array( 'zip' => $value );
+            } elseif ( in_array( $name, array( 'country', 'country/region' ), true ) ) {
+                $result += array( 'country' => $value );
+            }
+            if ( in_array( $name, array( 'phone', 'tel', 'telephone', 'mobile' ), true ) ) {
+                $result += array( 'phone' => $value );
             }
         }
         return $result;
@@ -303,19 +304,18 @@ class FacebookWordpressWPForms extends TrackableLeadFormIntegrationBase {
      */
     private function get_address_param_breakdown( $address_field_value ) {
         $result = array();
-        $fn     = function ( $input_param_name, $input, $result_param_name = null ) use ( &$result ) {
-            if ( isset( $input[ $input_param_name ] ) ) {
-                if ( empty( $result_param_name ) ) {
-                    $result[ $input_param_name ] = $input[ $input_param_name ];
-                } else {
-                    $result[ $result_param_name ] = $input[ $input_param_name ];
-                }
+        $keys   = array(
+            'city'    => 'city',
+            'state'   => 'state',
+            'country' => 'country',
+            'postal'  => 'zip',
+        );
+        foreach ( $keys as $input_key => $lead_key ) {
+            $part = $address_field_value[ $input_key ] ?? null;
+            if ( is_scalar( $part ) && '' !== trim( (string) $part ) ) {
+                $result[ $lead_key ] = $part;
             }
-        };
-        $fn( 'city', $address_field_value );
-        $fn( 'state', $address_field_value );
-        $fn( 'country', $address_field_value );
-        $fn( 'postal', $address_field_value, 'zip' );
+        }
         return $result;
     }
 

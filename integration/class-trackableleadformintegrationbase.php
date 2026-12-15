@@ -44,6 +44,14 @@ abstract class TrackableLeadFormIntegrationBase extends TrackableIntegrationBase
     const EVENT_NAME = FacebookPixel::LEAD;
 
     /**
+     * Whether automatic detection in this integration keeps the first match.
+     * Used to give the first matching field priority in editor suggestions.
+     *
+     * @var bool
+     */
+    protected const FIRST_AUTO_MATCH_WINS = false;
+
+    /**
      * Reads the form field mappings saved in wp-admin.
      *
      * @var FormFieldMapper
@@ -539,17 +547,12 @@ abstract class TrackableLeadFormIntegrationBase extends TrackableIntegrationBase
     }
 
     /**
-     * Proposes a mapping for a form from the same signals automatic detection
-     * uses, so the field mapping screen can pre-fill it for review instead of
-     * leaving every field unmapped.
+     * Proposes a mapping based on field definitions, using the integration's
+     * automatic detection priority. Submissions may skip empty fields; a
+     * suggestion cannot know their submitted values.
      *
-     * Automatic detection reads the fields in form order and a later field
-     * overwrites the Lead parameters an earlier one set, so when several
-     * fields qualify for a parameter (e.g. two email fields) the last one is
-     * sent. The suggestion follows the same rule: a field is proposed only
-     * if it supplies at least one Lead parameter no later field supplies.
-     * Saving the suggestion therefore sends what automatic detection sends
-     * (apply_field_mapping() also lets a later field win).
+     * When the first match wins, avoid suggesting a later compound field that
+     * would overwrite an earlier match if saved as an explicit mapping.
      *
      * @param string $form_id The native form id.
      * @return array<string,string> field_id => target, in form order.
@@ -574,7 +577,8 @@ abstract class TrackableLeadFormIntegrationBase extends TrackableIntegrationBase
 
         $suggested = array();
         $taken     = array();
-        foreach ( array_reverse( $candidates ) as $candidate ) {
+        $priority  = static::FIRST_AUTO_MATCH_WINS ? $candidates : array_reverse( $candidates );
+        foreach ( $priority as $candidate ) {
             list( $field_id, $target ) = $candidate;
             $produces                  = isset( FormFieldMapper::COMPOUND_TARGETS[ $target ] )
                 ? FormFieldMapper::COMPOUND_TARGETS[ $target ]
@@ -582,8 +586,14 @@ abstract class TrackableLeadFormIntegrationBase extends TrackableIntegrationBase
             if ( isset( $suggested[ $field_id ] ) || ! array_diff( $produces, $taken ) ) {
                 continue;
             }
+            if ( static::FIRST_AUTO_MATCH_WINS && array_intersect( $produces, $taken ) ) {
+                continue;
+            }
             $suggested[ $field_id ] = $target;
             $taken                  = array_merge( $taken, $produces );
+        }
+        if ( static::FIRST_AUTO_MATCH_WINS ) {
+            return $suggested;
         }
 
         // In form order, as get_form_fields() lists them (a field listed more
