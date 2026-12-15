@@ -26,7 +26,10 @@ use FacebookPixelPlugin\Core\FacebookSignalState;
 use FacebookPixelPlugin\Core\Pixel;
 use FacebookPixelPlugin\Core\FacebookPluginConfig;
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event;
+use FacebookPixelPlugin\Core\FacebookTrackingFacade;
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\CustomData;
+use FacebookPixelPlugin\FacebookAds\Object\ServerSide\UserData;
+use FacebookPixelPlugin\Integration\TrackableIntegrationBase;
 
 /**
  * PixelTest class.
@@ -257,6 +260,73 @@ final class PixelTest extends FacebookWordpressTestBase {
 
         $this->assertStringContainsString( '"event_id":"TestEventId"', $code );
         $this->assertStringContainsString( '"cacheable":false', $code );
+    }
+
+    /**
+     * An integration builds its AJAX queue payload before the response is returned.
+     * The payload should keep matching data, but not the release request's context.
+     *
+     * @return void
+     */
+    public function testHeldAjaxDeliveryStagesUserDataBeforeRenderingWithoutSending() {
+        $this->mock_wp_functions( true, true );
+        FacebookSignalState::hold();
+        FacebookSignalState::reset_queue();
+        $facade = \Mockery::mock( FacebookTrackingFacade::class, array( 'test-agent', '1234' ) )->makePartial();
+        $facade->shouldReceive( 'is_enabled' )->andReturn( true );
+        $facade->shouldReceive( 'track_server_event' )->never();
+        $integration = new class( $facade ) extends TrackableIntegrationBase {
+            protected function set_up_tracking() {}
+
+            protected function deliver_ajax_browser_event( $args ) {
+                echo $this->generate_pixel_script_for_ajax( $args[0], false ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Captured by the test.
+            }
+
+            public function submit( Event $event ) {
+                $this->deliver( $event, self::BROWSER_AJAX, self::SERVER_SYNC, array( $event ) );
+            }
+        };
+        $email = 'lead@example.test';
+        $event = $this->make_event( 'Lead', 'held-lead' )->setUserData(
+            ( new UserData() )->setEmail( $email )->setCity( 'Dublin' )->setClientUserAgent( 'request-only-agent' )
+        );
+
+        ob_start();
+        try {
+            $integration->submit( $event );
+        } finally {
+            $code = ob_get_clean();
+        }
+
+        $this->assertStringContainsString( 'FacebookSignal.queueEvent(', $code );
+        $this->assertStringContainsString( '"event_id":"held-lead"', $code );
+        $this->assertStringContainsString( '"em":["' . hash( 'sha256', $email ) . '"]', $code );
+        $this->assertStringContainsString( '"ct":["' . hash( 'sha256', 'dublin' ) . '"]', $code );
+        $this->assertStringNotContainsString( $email, $code );
+        $this->assertStringNotContainsString( 'request-only-agent', $code );
+        $this->assertStringNotContainsString( "fbq('track'", $code );
+        $this->assertConditionsMet();
+    }
+
+    /**
+     * Even staged matching data must not appear in HTML that can be cached.
+     *
+     * @return void
+     */
+    public function testHeldCacheableMarkupOmitsStagedUserData() {
+        $this->mock_wp_functions();
+        FacebookSignalState::hold();
+        $email = 'lead@example.test';
+        $event = $this->make_event( 'Lead', 'cacheable-lead' )->setUserData( ( new UserData() )->setEmail( $email ) );
+        FacebookSignalState::queue_event( $event );
+
+        $pixel = new Pixel( 'test-agent', '1234' );
+        $code  = $pixel->generate_queue_script_for_event( $event );
+
+        $this->assertStringContainsString( '"cacheable":true', $code );
+        $this->assertStringNotContainsString( '"user_data"', $code );
+        $this->assertStringNotContainsString( $email, $code );
+        $this->assertStringNotContainsString( hash( 'sha256', $email ), $code );
     }
 
     /**

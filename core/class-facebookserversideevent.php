@@ -27,13 +27,6 @@
 
 namespace FacebookPixelPlugin\Core;
 
-use FacebookPixelPlugin\FacebookAds\Api;
-use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event;
-use FacebookPixelPlugin\FacebookAds\Object\ServerSide\EventRequest;
-use FacebookPixelPlugin\FacebookAds\Object\ServerSide\UserData;
-use FacebookPixelPlugin\FacebookAds\Exception\Exception;
-use FacebookPixelPlugin\FacebookAds\Http\Exception\RequestException;
-
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
 /**
@@ -85,26 +78,31 @@ class FacebookServerSideEvent {
     /**
      * Tracks a given event and optionally sends it immediately.
      *
-     * @param object $event   The event to be tracked.
-     * @param bool   $send_now Optional. Whether to send the event immediately.
-     *                        Defaults to true. If true, the event will be sent
-     *                        immediately. If false, the event will be added to
-     *                        the pending events queue.
+     * @param object|array $event    Event or flat batch to be tracked.
+     * @param bool         $send_now Whether to dispatch now rather than storing
+     *                               the events in the pending queue.
      */
     public function track( $event, $send_now = true ) {
-        $this->tracked_events[] = $event;
-        if ( $send_now ) {
+        $events               = is_array( $event ) ? array_values( $event ) : array( $event );
+        $this->tracked_events = array_merge( $this->tracked_events, $events );
+        if ( ! $send_now ) {
+            $this->pending_events = array_merge( $this->pending_events, $events );
+            return;
+        }
+        if ( empty( $events ) ) {
+            return;
+        }
+
+        try {
             if ( FacebookSignalState::should_suppress_frontend_send() ) {
-                FacebookSignalState::queue_event( $event );
+                foreach ( $events as $queued_event ) {
+                    FacebookSignalState::queue_event( $queued_event );
+                }
             } else {
-                do_action(
-                    'send_server_events',
-                    array( $event ),
-                    1
-                );
+                do_action( 'send_server_events', $events, count( $events ) );
             }
-        } else {
-            $this->pending_events[] = $event;
+        } catch ( \Throwable $error ) {
+            ( new Logger() )->error( 'Meta Pixel: Could not schedule the CAPI event postback.' );
         }
     }
 
@@ -166,157 +164,45 @@ class FacebookServerSideEvent {
     /**
      * Sends a list of events to the Conversions API.
      *
-     * All CAPI event sending flows through this method.
+     * Uses the same bounded sender as the tracking facade.
      *
      * @param ServerEvent[] $events          The events to send.
      * @param string|null   $test_event_code Optional test event code.
      * @return array|null Result array with 'success' key, or null if skipped.
      */
     public static function send( $events, $test_event_code = null ) {
-        $events = apply_filters( 'before_conversions_api_event_sent', $events );
-        if ( empty( $events ) ) {
-            return null;
-        }
-
-        if ( FacebookSignalState::should_suppress_frontend_send() ) {
-            foreach ( $events as $queued_event ) {
-                FacebookSignalState::queue_event( $queued_event );
+        try {
+            $events = apply_filters( 'before_conversions_api_event_sent', $events );
+            if ( empty( $events ) ) {
+                return null;
             }
-            return null;
-        }
 
-        $pixel_id     = FacebookWordpressOptions::get_active_pixel_id();
-        $access_token = FacebookWordpressOptions::get_active_access_token();
-        $agent        = FacebookWordpressOptions::get_agent_string();
+            if ( FacebookSignalState::should_suppress_frontend_send() ) {
+                foreach ( $events as $queued_event ) {
+                    FacebookSignalState::queue_event( $queued_event );
+                }
+                return null;
+            }
 
-        if ( self::is_open_bridge_event( $events ) ) {
-            $agent .= '_ob';
-        }
+            if ( empty( FacebookWordpressOptions::get_active_pixel_id() ) ||
+                empty( FacebookWordpressOptions::get_active_access_token() ) ) {
+                return null;
+            }
 
-        if ( empty( $pixel_id ) || empty( $access_token ) ) {
-            return null;
-        }
-
-        if ( ! FacebookCapiCircuitBreaker::is_send_allowed() ) {
+            $sender = new CircuitBreakerAwareSyncCapiSender( new Logger(), $test_event_code );
+            $result = $sender->send( array_values( $events ), true );
+            unset( $result['sent_event_ids'] );
+            return $result;
+        } catch ( \Throwable $error ) {
+            ( new Logger() )->error( '[Facebook Pixel for WordPress] CAPI batch dropped: send preparation failed.' );
             return array(
                 'success' => false,
                 'error'   => array(
-                    'message' => 'Connection invalid (circuit open)',
+                    'message' => 'Conversions API send failed',
                     'code'    => 0,
                 ),
             );
         }
-
-        try {
-            $api = Api::init( null, null, $access_token );
-
-            $request = ( new EventRequest( $pixel_id ) )
-                    ->setEvents( $events )
-                    ->setPartnerAgent( $agent );
-
-            if ( $test_event_code ) {
-                $request->setTestEventCode( $test_event_code );
-            }
-
-            $response = $request->execute();
-
-            FacebookCapiCircuitBreaker::record_success();
-
-            // E2E instrumentation only: when running under the Playwright suite,
-            // record the transformed events that were actually sent so the tests
-            // can assert Pixel<->CAPI deduplication. No-op in production.
-            self::maybe_log_events_for_tests( $events );
-
-            return array(
-                'success'         => true,
-                'events_received' => $response->getEventsReceived(),
-            );
-        } catch ( \Exception $e ) {
-            FacebookCapiCircuitBreaker::record_exception( $e );
-            if ( self::should_log_exception( $e, $test_event_code ) ) {
-                // phpcs:disable WordPress.PHP.DevelopmentFunctions.error_log_error_log
-                error_log( '[Facebook Pixel for WordPress] CAPI error: ' . $e->getMessage() );
-                error_log( $e->getTraceAsString() );
-                // phpcs:enable WordPress.PHP.DevelopmentFunctions.error_log_error_log
-            }
-            return array(
-                'success' => false,
-                'error'   => self::build_error_payload( $e ),
-            );
-        }
-    }
-
-    /**
-     * Builds a user-facing error payload from an exception.
-     *
-     * @param \Exception $e The exception raised by the CAPI send.
-     * @return array
-     */
-    private static function build_error_payload( \Exception $e ) {
-        $error_message      = $e->getMessage();
-        $error_user_message = $error_message;
-
-        if ( $e instanceof RequestException ) {
-            $error_user_message = $e->getErrorUserMessage();
-            if ( empty( $error_user_message ) ) {
-                $error_user_message = $error_message;
-            }
-        }
-
-        return array(
-            'message'        => $error_message,
-            'error_user_msg' => $error_user_message,
-            'code'           => $e->getCode(),
-        );
-    }
-
-    /**
-     * Determines whether an exception should be written to debug.log.
-     *
-     * For test-event sends, RequestException errors are expected when payloads
-     * are invalid and are therefore not logged.
-     *
-     * @param \Exception  $e The exception raised by the CAPI send.
-     * @param string|null $test_event_code Optional test event code.
-     * @return bool
-     */
-    private static function should_log_exception( \Exception $e, $test_event_code = null ) {
-        if ( ! empty( $test_event_code ) && $e instanceof RequestException ) {
-            return false;
-        }
-
-        return true;
-    }
-
-    /**
-     * Checks if the given event is an OpenBridge event.
-     *
-     * This function determines if the provided event array contains exactly one
-     * event and if that event has custom data with a 'fb_integration_tracking'
-     * property set to 'wp-cloudbridge-plugin'. If these conditions are met,
-     * the function returns true, indicating the event is an OpenBridge event.
-     *
-     * @param array $events An array of events to check.
-     * @return bool True if the event is an OpenBridge event, false otherwise.
-     */
-    private static function is_open_bridge_event( $events ) {
-        if ( count( $events ) !== 1 ) {
-            return false;
-        }
-
-        $custom_data = $events[0]->getCustomData();
-        if ( ! $custom_data ) {
-            return false;
-        }
-
-        $custom_properties = $custom_data->getCustomProperties();
-        if ( ! $custom_properties ||
-            ! isset( $custom_properties['fb_integration_tracking'] ) ) {
-            return false;
-        }
-
-        return 'wp-cloudbridge-plugin' ===
-        $custom_properties['fb_integration_tracking'];
     }
 
     /**

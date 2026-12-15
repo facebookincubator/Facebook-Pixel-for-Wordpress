@@ -269,6 +269,8 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
             // the runtime also determines that this is a fresh page.
             $payload['fresh_event_id'] = ! self::are_signals_held();
         }
+        // Hashes and other match keys are visitor-specific too. Never embed
+        // them in markup that can be shared by a full-page cache.
         if ( ! $payload['cacheable'] && ! empty( $event_id ) ) {
             $queued_user_data = FacebookSignalState::get_queued_user_data( $event_id );
             if ( null !== $queued_user_data ) {

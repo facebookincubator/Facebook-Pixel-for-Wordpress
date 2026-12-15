@@ -23,8 +23,10 @@
 
 namespace FacebookPixelPlugin\Core;
 
+use FacebookPixelPlugin\FacebookAds\Exception\Exception as SdkException;
 use FacebookPixelPlugin\FacebookAds\Http\Exception\AuthorizationException;
 use FacebookPixelPlugin\FacebookAds\Http\Exception\PermissionException;
+use FacebookPixelPlugin\FacebookAds\Http\Exception\RequestException;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
@@ -32,6 +34,44 @@ defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
  * Class FacebookCapiCircuitBreaker
  */
 class FacebookCapiCircuitBreaker {
+
+    const TRANSPORT_COOLDOWN_TRANSIENT = 'fbp_capi_transport_cooldown';
+    const TRANSPORT_COOLDOWN_SECONDS   = 30;
+
+    /**
+     * Whether recent transport failure is temporarily suppressing sends.
+     * Kept separate from the existing invalid-credentials state.
+     *
+     * @return bool
+     */
+    public static function is_transport_cooling_down() {
+        return false !== get_transient( self::TRANSPORT_COOLDOWN_TRANSIENT );
+    }
+
+    /**
+     * Pause delivery after a cURL timeout or HTTP 5xx. Returns a safe reason
+     * for logging, or null when the failure does not warrant a cooldown.
+     *
+     * @param \Throwable $error The failure raised by the sender.
+     * @return string|null
+     */
+    public static function record_transport_failure( \Throwable $error ) {
+        $reason = null;
+        if ( $error instanceof RequestException ) {
+            $status = $error->getHttpStatusCode();
+            if ( $status >= 500 && $status < 600 ) {
+                $reason = 'upstream HTTP 5xx';
+            }
+        } elseif ( $error instanceof SdkException && 28 === $error->getCode() ) {
+            // CurlAdapter reports CURLE_OPERATION_TIMEDOUT as SDK error 28.
+            $reason = 'transport timeout';
+        }
+
+        if ( null !== $reason ) {
+            set_transient( self::TRANSPORT_COOLDOWN_TRANSIENT, true, self::TRANSPORT_COOLDOWN_SECONDS );
+        }
+        return $reason;
+    }
 
     /**
      * Checks whether sending is allowed right now.

@@ -20,6 +20,7 @@
 namespace FacebookPixelPlugin\Core;
 
 use FacebookPixelPlugin\FacebookAds\Http\Exception\RequestException;
+use FacebookPixelPlugin\FacebookAds\Object\ServerSide\EventRequest;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
@@ -32,6 +33,16 @@ defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
  * See AsyncCapiSender for the out-of-band (background) path.
  */
 class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
+    const CONNECT_TIMEOUT = 1;
+    const TOTAL_TIMEOUT   = 2;
+
+    /**
+     * Whether this sender has already logged a cooldown drop this request.
+     *
+     * @var bool
+     */
+    private $logged_cooldown_drop = false;
+
     /**
      * Logger for CAPI send failures. Injected so it can be mocked in tests.
      *
@@ -66,23 +77,25 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
      * plus 'sent_event_ids' on success: the ids that went out after the
      * before_conversions_api_event_sent filter ran.
      *
-     * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event[] $events The events to send.
+     * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event[] $events           The events to send.
+     * @param bool                                                       $already_filtered Whether the legacy caller already applied the send filter.
      * @return array The send result: 'success' bool, plus 'events_received' on
      *               success or an 'error' payload on failure.
      */
-    public function send( $events ) {
-        if ( ! FacebookCapiCircuitBreaker::is_send_allowed() ) {
-            return array(
-                'success' => false,
-                'error'   => array(
-                    'message' => 'Connection invalid (circuit open)',
-                    'code'    => 0,
-                ),
-            );
-        }
-
+    public function send( $events, $already_filtered = false ) {
         try {
-            $response = $this->send_request( $events, $this->get_partner_agent( $events ), $this->test_event_code );
+            if ( ! FacebookCapiCircuitBreaker::is_send_allowed() ) {
+                return $this->send_failure( 'Connection invalid (circuit open)' );
+            }
+            if ( FacebookCapiCircuitBreaker::is_transport_cooling_down() ) {
+                if ( ! $this->logged_cooldown_drop ) {
+                    $this->logger->error( '[Facebook Pixel for WordPress] CAPI batch dropped during transport cooldown.' );
+                    $this->logged_cooldown_drop = true;
+                }
+                return $this->send_failure( 'Conversions API temporarily unavailable (transport cooldown)' );
+            }
+
+            $response = $this->send_request( $events, $this->get_partner_agent( $events ), $this->test_event_code, $already_filtered );
             if ( null === $response ) {
                 // The before_conversions_api_event_sent filter removed every
                 // event, so no request was made and there is no outcome to
@@ -101,30 +114,63 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
                 // acknowledge delivery must use this list, not their input.
                 'sent_event_ids'  => $this->last_sent_event_ids(),
             );
-        } catch ( \Exception $e ) {
-            FacebookCapiCircuitBreaker::record_exception( $e );
-            if ( $this->should_log_exception( $e ) ) {
-                $this->logger->error(
-                    '[Facebook Pixel for WordPress] CAPI error: ' . $e->getMessage()
-                );
-                $this->logger->error( $e->getTraceAsString() );
+        } catch ( \Throwable $error ) {
+            $transport_failure = FacebookCapiCircuitBreaker::record_transport_failure( $error );
+            if ( null !== $transport_failure ) {
+                $this->logger->error( '[Facebook Pixel for WordPress] CAPI batch dropped: ' . $transport_failure . '; transport cooldown started.' );
+                return $this->send_failure( 'Conversions API temporarily unavailable' );
+            }
+
+            if ( $error instanceof \Exception ) {
+                FacebookCapiCircuitBreaker::record_exception( $error );
+            }
+            if ( $this->should_log_exception( $error ) ) {
+                // SDK messages and traces can include request data or secrets.
+                $this->logger->error( '[Facebook Pixel for WordPress] CAPI batch dropped: send failed.' );
             }
             return array(
                 'success' => false,
-                'error'   => $this->build_error_payload( $e ),
+                'error'   => $this->build_error_payload( $error ),
             );
         }
+    }
+
+    /**
+     * Executes a CAPI request with a short in-request network budget.
+     *
+     * @param EventRequest $request The request to execute.
+     * @return \FacebookPixelPlugin\FacebookAds\Object\ServerSide\EventResponse
+     */
+    protected function execute_request( EventRequest $request ) {
+        $request->setTimeouts( self::CONNECT_TIMEOUT, self::TOTAL_TIMEOUT );
+        return parent::execute_request( $request );
+    }
+
+    /**
+     * Returns a failed send with a fixed message and no request details.
+     *
+     * @param string $message Safe failure reason.
+     * @return array
+     */
+    private function send_failure( $message ) {
+        return array(
+            'success' => false,
+            'error'   => array(
+                'message' => $message,
+                'code'    => 0,
+            ),
+        );
     }
 
     /**
      * Builds a user-facing error payload from an exception, preferring the CAPI
      * "error_user_msg" when the SDK provides one.
      *
-     * @param \Exception $e The exception raised by the CAPI send.
+     * @param \Throwable $e The exception raised by the CAPI send.
      * @return array The error payload: 'message', 'error_user_msg' and 'code'.
      */
-    private function build_error_payload( \Exception $e ) {
-        $error_message      = $e->getMessage();
+    private function build_error_payload( \Throwable $e ) {
+        $error_message      = $e instanceof RequestException ? $e->getMessage() : 'Conversions API send failed';
         $error_user_message = $error_message;
 
         if ( $e instanceof RequestException ) {
@@ -145,10 +191,10 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
      * Whether an exception should be logged. Test-event RequestExceptions are
      * expected when a payload is deliberately invalid, so they are not logged.
      *
-     * @param \Exception $e The exception raised by the CAPI send.
+     * @param \Throwable $e The exception raised by the CAPI send.
      * @return bool
      */
-    private function should_log_exception( \Exception $e ) {
+    private function should_log_exception( \Throwable $e ) {
         if ( ! empty( $this->test_event_code ) && $e instanceof RequestException ) {
             return false;
         }

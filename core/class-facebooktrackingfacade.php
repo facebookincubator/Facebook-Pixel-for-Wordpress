@@ -25,6 +25,7 @@ use Exception;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
+use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event;
 use FacebookPixelPlugin\Utils\WordPressUtils;
 
 /**
@@ -196,12 +197,12 @@ class FacebookTrackingFacade {
     }
 
     /**
-     * Sends the event to CAPI for the given server mode. When signals are held
-     * on a front-end request the event is queued for later release instead.
+     * Sends one event or a flat batch to CAPI for the given server mode. When
+     * signals are held on a front-end request, each event is queued instead.
      * Cache warmups are not a visitor action and must not send CAPI.
      *
-     * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event  The event.
-     * @param string                                                   $server SERVER_SYNC, SERVER_ASYNC or SERVER_NONE.
+     * @param Event|Event[] $event  The event or batch.
+     * @param string        $server SERVER_SYNC, SERVER_ASYNC or SERVER_NONE.
      * @throws \Exception When the server delivery mode is not supported.
      * @return array|null The CAPI result if sent synchronously, otherwise null.
      */
@@ -213,14 +214,21 @@ class FacebookTrackingFacade {
         if ( self::SERVER_NONE === $server || WordPressUtils::is_cache_preload_request() ) {
             return;
         }
+        $events = is_array( $event ) ? array_values( $event ) : array( $event );
+        if ( empty( $events ) ) {
+            return;
+        }
+
         if ( FacebookSignalState::should_suppress_frontend_send() ) {
-            FacebookSignalState::queue_event( $event );
+            foreach ( $events as $server_event ) {
+                FacebookSignalState::queue_event( $server_event );
+            }
         } else {
             switch ( $server ) {
                 case self::SERVER_SYNC:
-                    return $this->capi->send( array( $event ), Capi::CAPI_SYNC );
+                    return $this->capi->send( $events, Capi::CAPI_SYNC );
                 case self::SERVER_ASYNC:
-                    $this->capi->send( array( $event ), Capi::CAPI_ASYNC );
+                    $this->capi->send( $events, Capi::CAPI_ASYNC );
                     break;
                 default:
                     throw new \Exception( esc_html( $server ) . ' is not implemented' );

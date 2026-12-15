@@ -158,6 +158,10 @@ final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
         'event_id'         => 'evt-1',
         'event_time'       => 1234,
         'event_source_url' => 'https://www.pikachu.com/product/1',
+        'user_data'        => array(
+          'em'          => array( hash( 'sha256', 'lead@example.test' ) ),
+          'external_id' => array( 'synthetic-external-id' ),
+        ),
         'custom_data'      => array(
           'currency' => 'USD',
           'value'    => 10,
@@ -168,6 +172,9 @@ final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
     $this->assertEquals( 'Purchase', $event->getEventName() );
     $this->assertEquals( 'evt-1', $event->getEventId() );
     $this->assertEquals( 1234, $event->getEventTime() );
+    $user_data = $event->getUserData()->normalize();
+    $this->assertSame( array( hash( 'sha256', 'lead@example.test' ) ), $user_data['em'] );
+    $this->assertSame( array( 'synthetic-external-id' ), $user_data['external_id'] );
     $this->assertEquals(
       'https://www.pikachu.com/product/1',
       $event->getEventSourceUrl()
