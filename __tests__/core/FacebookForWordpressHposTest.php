@@ -77,6 +77,44 @@ final class FacebookForWordpressHposTest extends FacebookWordpressTestBase {
     }
 
     /**
+     * Tracking hooks require an active Pixel, and work when the host plugin
+     * directory is renamed.
+     *
+     * @param string $pixel_id The configured Pixel ID.
+     * @param int    $count    The expected number of registered cart containers.
+     * @dataProvider pixelIdProvider
+     * @return void
+     */
+    public function testInitTrackingRequiresPixelId( $pixel_id, $count ) {
+        $this->mockIsInternalUser( false );
+        $this->bootstrapPluginEntrypoint();
+        \WP_Mock::userFunction( 'get_option', array( 'return' => array( 'woocommerce-main/woocommerce.php' ) ) );
+        \WP_Mock::userFunction( 'is_multisite', array( 'return' => false ) );
+        \WP_Mock::userFunction( 'esc_attr', array( 'return_arg' => 0 ) );
+
+        $class  = new \ReflectionClass( \FacebookPixelPlugin\FacebookForWordpress::class );
+        $plugin = $class->newInstanceWithoutConstructor();
+        $facade = $this->make_signals();
+        $facade->pixel_id = $pixel_id;
+
+        $plugin->initialize_integrations( $facade );
+
+        $this->assertCount( $count, $this->registered_ajax_dom );
+    }
+
+    /**
+     * Pixel ID cases for the integration loader.
+     *
+     * @return array
+     */
+    public function pixelIdProvider() {
+        return array(
+            'not connected' => array( '', 0 ),
+            'connected'     => array( '1234', 1 ),
+        );
+    }
+
+    /**
      * Tests that the HPOS compatibility action is registered on
      * before_woocommerce_init.
      *

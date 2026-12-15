@@ -129,7 +129,7 @@ abstract class TrackableIntegrationBase {
      * @param string                                                   $server  SERVER_SYNC, SERVER_ASYNC, SERVER_NONE.
      * @param array                                                    $args    Extra arguments forwarded to deliver_ajax_browser_event() for BROWSER_AJAX.
      * @throws \Exception When the browser delivery mode is not supported.
-     * @return void
+     * @return array|null The CAPI result if sent synchronously, otherwise null.
      */
     protected function deliver( $event, $browser = self::BROWSER_INLINE, $server = self::SERVER_SYNC, $args = array() ) {
         switch ( $browser ) {
@@ -145,7 +145,7 @@ abstract class TrackableIntegrationBase {
                 throw new \Exception( esc_html( $browser ) . ' is not implemented' );
         }
 
-        $this->signals->track_server_event( $event, $server );
+        return $this->signals->track_server_event( $event, $server );
     }
 
     /**

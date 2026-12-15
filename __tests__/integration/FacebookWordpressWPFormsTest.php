@@ -90,7 +90,7 @@ final class FacebookWordpressWPFormsTest extends FacebookWordpressTestBase {
      */
     public function testWPFormsProIsTrackedAndListed() {
         self::mockIsInternalUser( false );
-        $this->install_plugin_files( array( FacebookWordpressWPForms::PRO_PLUGIN_FILE ) );
+        $this->mock_active_plugins( array( FacebookWordpressWPForms::PRO_PLUGIN_FILE ) );
         \WP_Mock::userFunction( 'wpforms', array( 'return' => null ) );
 
         $obj = $this->make_integration();
@@ -115,7 +115,7 @@ final class FacebookWordpressWPFormsTest extends FacebookWordpressTestBase {
      * @return void
      */
     public function testFormsAreNotListedWhenTheyAreNotTracked() {
-        $this->install_plugin_files( array() );
+        $this->mock_active_plugins( array() );
         \WP_Mock::userFunction( 'wpforms', array( 'return' => null ) );
 
         $this->assertFalse( $this->make_integration()->is_field_mapping_available() );

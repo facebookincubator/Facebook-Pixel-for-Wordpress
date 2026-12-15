@@ -202,7 +202,7 @@ class FacebookTrackingFacade {
      * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event  The event.
      * @param string                                                   $server SERVER_SYNC, SERVER_ASYNC or SERVER_NONE.
      * @throws \Exception When the server delivery mode is not supported.
-     * @return void
+     * @return array|null The CAPI result if sent synchronously, otherwise null.
      */
     public function track_server_event( $event, $server = self::SERVER_SYNC ) {
         if ( ! $this->is_enabled() ) {
@@ -217,8 +217,7 @@ class FacebookTrackingFacade {
         } else {
             switch ( $server ) {
                 case self::SERVER_SYNC:
-                    $this->capi->send( array( $event ), Capi::CAPI_SYNC );
-                    break;
+                    return $this->capi->send( array( $event ), Capi::CAPI_SYNC );
                 case self::SERVER_ASYNC:
                     $this->capi->send( array( $event ), Capi::CAPI_ASYNC );
                     break;

@@ -197,9 +197,14 @@ class FacebookForWordpress {
             'facebook_for_wordpress_integrations',
             self::INTEGRATIONS
         );
+        $has_pixel = ! empty( $tracking_facade->pixel_id );
         foreach ( $integrations as $integration_class ) {
             $integration = new $integration_class( $tracking_facade );
-            $integration->initialize();
+            // Keep field-mapping settings available, but do not install public
+            // tracking hooks or AJAX listeners without the Pixel base code.
+            if ( $has_pixel ) {
+                $integration->initialize();
+            }
             $this->integrations[] = $integration;
         }
     }

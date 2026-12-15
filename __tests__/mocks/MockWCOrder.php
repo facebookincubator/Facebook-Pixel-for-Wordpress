@@ -135,6 +135,51 @@ final class MockWCOrder {
     }
 
     /**
+     * Order metadata written through the WooCommerce CRUD API.
+     *
+     * @var array
+     */
+    private $meta = array();
+
+    /**
+     * Returns the stable WooCommerce order key.
+     *
+     * @return string
+     */
+    public function get_order_key() {
+        return 'wc_order_test';
+    }
+
+    /**
+     * Retrieves order metadata.
+     *
+     * @param string $key The metadata key.
+     * @return string
+     */
+    public function get_meta( $key ) {
+        return $this->meta[ $key ] ?? '';
+    }
+
+    /**
+     * Updates order metadata.
+     *
+     * @param string $key   The metadata key.
+     * @param string $value The metadata value.
+     * @return void
+     */
+    public function update_meta_data( $key, $value ) {
+        $this->meta[ $key ] = $value;
+    }
+
+    /**
+     * Saves order metadata; the test double stores it in memory.
+     *
+     * @return void
+     */
+    public function save_meta_data() {
+    }
+
+    /**
      * Retrieves the billing first name.
      *
      * @return string The billing first name.

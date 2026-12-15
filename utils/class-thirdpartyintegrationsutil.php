@@ -45,19 +45,32 @@ class ThirdPartyIntegrationsUtil {
     private static $all_active_plugins = array();
 
     /**
-     * Whether the given third-party integration plugin is installed.
+     * Whether an active plugin has the expected main file, regardless of its
+     * install directory (for example, a plugin installed from a GitHub ZIP).
      *
-     * @param string $integration_file The plugin's main file (e.g. 'folder/plugin.php').
-     * @return bool True if the plugin file exists in the plugins directory.
+     * @param string $integration_file The expected main file (e.g. 'folder/plugin.php').
+     * @return bool True when a matching plugin is active on the site or network.
      */
     public static function is_integration_available( $integration_file ) {
         if ( empty( $integration_file ) ) {
             return false;
         }
-        $plugin_dir = defined( 'WP_PLUGIN_DIR' )
-            ? WP_PLUGIN_DIR
-            : ABSPATH . 'wp-content/plugins';
-        return file_exists( trailingslashit( $plugin_dir ) . $integration_file );
+
+        $active_plugins = (array) get_option( 'active_plugins', array() );
+        if ( is_multisite() ) {
+            $active_plugins = array_merge(
+                $active_plugins,
+                array_keys( (array) get_site_option( 'active_sitewide_plugins', array() ) )
+            );
+        }
+
+        $main_file = basename( $integration_file );
+        foreach ( $active_plugins as $active_plugin ) {
+            if ( basename( $active_plugin ) === $main_file ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

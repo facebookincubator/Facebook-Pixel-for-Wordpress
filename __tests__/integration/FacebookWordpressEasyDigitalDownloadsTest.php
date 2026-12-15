@@ -190,6 +190,28 @@ final class FacebookWordpressEasyDigitalDownloadsTest extends FacebookWordpressT
     }
 
     /**
+     * Tests that EDD's loaded APIs enable hooks with no dependency on the
+     * Lite plugin being installed at its default path.
+     *
+     * @return void
+     */
+    public function testLoadedEddApisEnableTracking() {
+        self::mockIsInternalUser( false );
+        $this->mock_edd_store();
+        $integration = $this->make_integration();
+        \WP_Mock::expectActionAdded(
+            'edd_payment_receipt_after',
+            array( $integration, 'track_purchase_event' ),
+            10,
+            2
+        );
+
+        $integration->initialize();
+
+        $this->assertHooksAdded();
+    }
+
+    /**
      * Tests that no hooks are wired for an internal user.
      *
      * @return void

@@ -28,6 +28,7 @@ use FacebookPixelPlugin\Core\FacebookPluginUtils;
 use FacebookPixelPlugin\Core\FacebookSignalState;
 use FacebookPixelPlugin\Integration\Helpers\EasyDigitalDownloadsIntegrationHelper;
 use FacebookPixelPlugin\Utils\WordPressUtils;
+use Override;
 
 /**
  * Tracking integration for the Easy Digital Downloads plugin.
@@ -36,6 +37,17 @@ class FacebookWordpressEasyDigitalDownloads extends TrackableIntegrationBase {
 
     const PLUGIN_FILE      = 'easy-digital-downloads/easy-digital-downloads.php';
     const INTEGRATION_NAME = 'easy-digital-downloads';
+
+    /**
+     * Detects the loaded EDD APIs shared by Lite and Pro, even if the entry
+     * point differs from the Lite plugin's main file.
+     *
+     * @return bool True when Easy Digital Downloads is loaded.
+     */
+    #[Override]
+    protected function is_integration_available() {
+        return function_exists( 'EDD' ) && function_exists( 'edd_get_payment_meta' );
+    }
 
     /**
      * Registers the WordPress action hooks used to track Easy Digital

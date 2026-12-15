@@ -47,10 +47,10 @@ final class FormFieldDiscoveryTest extends FacebookWordpressTestBase {
      * @return \FacebookPixelPlugin\Integration\TrackableLeadFormIntegrationBase
      */
     private function make( $class, array $mappings = array() ) {
-        // The plugins are installed, so tracking is set up for them.
-        $this->install_plugin_files(
+        // The plugins are active, so tracking is set up for them.
+        $this->mock_active_plugins(
             array(
-                FacebookWordpressContactForm7::PLUGIN_FILE,
+                'contact-form-7-main/wp-contact-form-7.php',
                 FacebookWordpressWPForms::PLUGIN_FILE,
                 FacebookWordpressNinjaForms::PLUGIN_FILE,
                 FacebookWordpressFormidableForm::PLUGIN_FILE,
