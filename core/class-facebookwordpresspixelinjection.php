@@ -117,6 +117,11 @@ class FacebookWordpressPixelInjection {
      * @return void
      */
     public function inject_pixel_noscript_code() {
+        // A noscript image cannot check the visitor's browser consent. Do not
+        // embed one in HTML a consent bridge can serve to a held visitor.
+        if ( Signals::requires_browser_consent() || FacebookSignalState::is_held() || WordPressUtils::is_cache_preload_request() ) {
+            return;
+        }
         echo FacebookPixel::get_pixel_noscript_code(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
     }
 
@@ -142,6 +147,7 @@ class FacebookWordpressPixelInjection {
                 'ajaxUrl'       => admin_url( 'admin-ajax.php' ),
                 'signalsAction' => Signals::AJAX_ACTION,
                 'signalsNonce'  => wp_create_nonce( Signals::NONCE_ACTION ),
+                'nonceAction'   => Signals::NONCE_REFRESH_ACTION,
             )
         );
     }
@@ -162,12 +168,13 @@ class FacebookWordpressPixelInjection {
         );
 
         $config = array(
-            'held'          => false,
-            'ajaxUrl'       => admin_url( 'admin-ajax.php' ),
-            'releaseAction' => ReleaseSignalsAjax::ACTION,
-            'pixelId'       => $pixel_id,
-            'attribution'   => (object) array(),
-            'capig'         => FacebookWordpressOptions::get_capig(),
+            'held'            => false,
+            'requiresConsent' => Signals::requires_browser_consent(),
+            'ajaxUrl'         => admin_url( 'admin-ajax.php' ),
+            'releaseAction'   => ReleaseSignalsAjax::ACTION,
+            'pixelId'         => $pixel_id,
+            'attribution'     => (object) array(),
+            'capig'           => FacebookWordpressOptions::get_capig(),
         );
 
         // Only a response a page cache may store carries its generation time.
@@ -177,6 +184,7 @@ class FacebookWordpressPixelInjection {
         if ( WordPressUtils::is_cacheable_response() ) {
             $config['generatedAt'] = time();
             $config['staleAfter']  = Pixel::get_cache_threshold();
+            $config['cacheWarmup'] = WordPressUtils::is_cache_preload_request();
         }
 
         if ( FacebookSignalState::is_held() ) {

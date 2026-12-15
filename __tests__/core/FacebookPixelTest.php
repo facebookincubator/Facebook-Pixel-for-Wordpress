@@ -110,7 +110,7 @@ final class FacebookPixelTest extends FacebookWordpressTestBase {
    * function returns a string that starts
    * with <script and ends with </script.
    * It also tests that the string contains
-   * the given keyword, as well as the 'track' keyword.
+   * the given keyword, as well as the runtime queue call.
    *
    * @param string $method_name The name of the method to test.
    * @param string $keyword The keyword to search for.
@@ -125,7 +125,7 @@ final class FacebookPixelTest extends FacebookWordpressTestBase {
     FacebookPixel::set_pixel_id( '123' );
     $code = FacebookPixel::$method_name();
     $this->assertCodeStartAndEndWithScript( $code );
-    $this->assertCodePatternMatch( $code, array( 'track', $keyword ) );
+    $this->assertCodePatternMatch( $code, array( 'FacebookSignal.queueEvent', $keyword ) );
   }
 
   /**
@@ -137,22 +137,20 @@ final class FacebookPixelTest extends FacebookWordpressTestBase {
    * function returns a string that starts
    * with <script and ends with </script. It
    * also tests that the string contains
-   * the given keyword, as well as the 'track'
-   * keyword. It also tests that if the
+   * the given keyword, as well as the runtime queue call. It also tests that if the
    * $with_script_tag parameter is set to false,
    * the returned string does not start
    * with <script and does not end with </script.
-   * If the $event_name parameter is
-   * not set, the 'trackCustom' keyword is used instead.
    *
    * @return void
    */
   public function testCanGetPixelTrackCode() {
+    $this->mockCacheableResponse();
     \WP_Mock::userFunction(
       'wp_json_encode',
       array(
         'args'   => array(
-          \Mockery::type( 'array' ),
+          \Mockery::any(),
           \Mockery::type( 'int' ),
         ),
         'return' => function ( $data, $options ) {
@@ -175,10 +173,10 @@ final class FacebookPixelTest extends FacebookWordpressTestBase {
     );
     $this->assertCodeStartAndEndWithScript( $code );
 
-    $this->assertStringContainsString(
-      "fbq('trackCustom', 'mockEvent', {\"key\":\"value\"});",
-      $code
-    );
+    $this->assertStringContainsString( 'FacebookSignal.queueEvent(', $code );
+    $this->assertStringContainsString( '"event_name":"mockEvent"', $code );
+    $this->assertStringContainsString( '"is_custom":true', $code );
+    $this->assertStringNotContainsString( 'fbq(', $code );
 
     $code = FacebookPixel::get_pixel_track_code(
       'mockEvent',
@@ -236,6 +234,7 @@ final class FacebookPixelTest extends FacebookWordpressTestBase {
    * @return void
    */
   public function testGetPixelPageViewCode() {
+    $this->mockCacheableResponse();
     \WP_Mock::userFunction(
       'wp_json_encode',
       array(
@@ -269,6 +268,22 @@ final class FacebookPixelTest extends FacebookWordpressTestBase {
 
     $this->assertSame( 'event-1', $payload['event_id'] );
     $this->assertTrue( $payload['cacheable'] );
+  }
+
+  /**
+   * User data staged for held delivery must never enter shared HTML.
+   *
+   * @return void
+   */
+  public function testCacheableMarkupOmitsStagedUserData() {
+    $this->mockCacheableResponse();
+    $user_data = ( new \FacebookPixelPlugin\FacebookAds\Object\ServerSide\UserData() )
+      ->setEmail( 'guest@example.test' );
+    $event = ( new \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event() )
+      ->setEventId( 'staged' )->setUserData( $user_data );
+    \FacebookPixelPlugin\Core\FacebookSignalState::queue_event( $event );
+    $payload = FacebookPixel::build_queue_payload( 'ViewContent', array( 'eventID' => 'staged' ) );
+    $this->assertArrayNotHasKey( 'user_data', $payload );
   }
 
   /**

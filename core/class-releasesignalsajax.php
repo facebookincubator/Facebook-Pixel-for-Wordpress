@@ -106,28 +106,26 @@ class ReleaseSignalsAjax {
      * @return void
      */
     public function handle() {
+        $nonce = isset( $_SERVER['HTTP_X_FBPIX_SIGNALS_NONCE'] )
+            ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FBPIX_SIGNALS_NONCE'] ) )
+            : '';
+        if ( ! wp_verify_nonce( $nonce, Signals::NONCE_ACTION ) ) {
+            wp_send_json_error( array( 'code' => Signals::INVALID_NONCE_CODE ), 403 );
+            return;
+        }
+
         $body = json_decode( file_get_contents( 'php://input' ), true );
 
         if ( ! is_array( $body ) ) {
             wp_send_json_error( array( 'message' => 'Invalid request body.' ), 400 );
+            return;
         }
 
-        // On cached pages the nonce in the original render is stale.
-        // Gate on the signal-state cookie instead; only browsers that have been
-        // through the hold/release flow carry this cookie.
-        $signal_state = isset( $_COOKIE[ FacebookSignalState::COOKIE_NAME ] )
-            ? sanitize_text_field( wp_unslash( $_COOKIE[ FacebookSignalState::COOKIE_NAME ] ) )
-            : '';
-
-        if ( empty( $signal_state ) ) {
-            wp_send_json_error( array( 'message' => 'Missing signal state.' ), 403 );
-        }
-
-        // The browser writes `active` before it posts the queue. A `held` cookie
-        // here means the visitor withdrew after asking for the release, so the
-        // queued events must not be sent.
-        if ( ! self::is_releasable_state( $signal_state ) ) {
+        // A nonce authorizes the request, not the visitor's consent. Respect
+        // the active cookie and any server-side CMP hold on this request.
+        if ( ! self::is_releasable_state( Signals::get_signal_state() ) || FacebookSignalState::is_held() ) {
             wp_send_json_error( array( 'message' => 'Signals are held.' ), 403 );
+            return;
         }
 
         if ( $this->is_rate_limited() ) {
@@ -217,12 +215,12 @@ class ReleaseSignalsAjax {
     /**
      * Whether a signal-state cookie value allows queued events to be released.
      *
-     * @param string $signal_state Cookie value.
+     * @param string|null $signal_state Cookie value.
      *
      * @return bool
      */
     public static function is_releasable_state( $signal_state ) {
-        return '' !== $signal_state && Signals::STATE_HELD !== $signal_state;
+        return Signals::STATE_ACTIVE === $signal_state;
     }
 
     /**

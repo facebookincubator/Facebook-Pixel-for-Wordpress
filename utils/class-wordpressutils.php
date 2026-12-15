@@ -138,6 +138,26 @@ class WordPressUtils {
     }
 
     /**
+     * Whether this read-only request is explicitly marked as a cache warmup
+     * or speculative fetch. A missing consent/session cookie is not a marker.
+     *
+     * @return bool
+     */
+    public static function is_cache_preload_request() {
+        $method = isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : '';
+        if ( 'GET' !== $method && 'HEAD' !== $method ) {
+            return false;
+        }
+
+        $purpose = isset( $_SERVER['HTTP_SEC_PURPOSE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_SEC_PURPOSE'] ) ) : '';
+        $legacy  = isset( $_SERVER['HTTP_PURPOSE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_PURPOSE'] ) ) : '';
+        $agent   = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
+
+        return (bool) preg_match( '/\b(?:prefetch|prerender)\b/i', $purpose . ' ' . $legacy )
+            || (bool) preg_match( '~\b(?:WP Rocket/Preload|LiteSpeed[ _]Cache[ _]Crawler)\b~i', $agent );
+    }
+
+    /**
      * Returns the current user's personally identifiable information.
      *
      * @return array The user info extracted from the session.

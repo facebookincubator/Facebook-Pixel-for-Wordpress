@@ -22,38 +22,27 @@ namespace FacebookPixelPlugin\Core;
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\CustomData;
-use FacebookPixelPlugin\Utils\WordPressUtils;
 
 /**
  * Handles browser-side Meta Pixel event tracking.
  *
- * Queues events during a request and renders the corresponding fbq() JavaScript
- * into the page, distinguishing standard events (track) from custom events
- * (trackCustom).
+ * Queues events during a request and renders consent-aware calls for the
+ * FacebookSignal runtime, distinguishing standard events from custom events.
  */
 class Pixel {
 
     /**
-     * Browser events queued during the request, flushed to fbq() output.
+     * Browser events queued during the request for output in the footer.
      *
      * @var \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event[]
      */
     private $browser_events = array();
 
-    const EVENT_ID       = 'eventID';
-    const TRACK          = 'track';
-    const TRACK_CUSTOM   = 'trackCustom';
-    const SCRIPT_TAG     =
+    const EVENT_ID     = 'eventID';
+    const TRACK        = 'track';
+    const TRACK_CUSTOM = 'trackCustom';
+    const SCRIPT_TAG   =
     "<script type='text/javascript'>%s</script>";
-    const FBQ_EVENT_CODE = "fbq('%s', '%s', %s, %s);";
-    const FBQ_AGENT_CODE =
-    "fbq('set', 'agent', window.FacebookSignal && FacebookSignal.tagAgent ? FacebookSignal.tagAgent('%1\$s') : '%1\$s', '%2\$s');";
-    // Wraps the fbq() options of an event rendered into cacheable markup. A
-    // cached copy of the page hands the same event id to every visitor who
-    // receives it, so a stale copy fires without one.
-    const FBQ_CACHEABLE_OPTIONS_CODE =
-    '(window.FacebookSignal && FacebookSignal.isStalePage && FacebookSignal.isStalePage() ? {} : %s)';
-
     /**
      * The list of standard (normal) Meta Pixel events.
      *
@@ -85,20 +74,6 @@ class Pixel {
     );
 
     /**
-     * The partner agent string.
-     *
-     * @var string
-     */
-    private $agent_string;
-
-    /**
-     * The Meta Pixel id.
-     *
-     * @var string
-     */
-    private $pixel_id;
-
-    /**
      * Registered AJAX DOM elements (footer markup such as AJAX listener scripts
      * or cart-fragment placeholders) printed on wp_footer.
      *
@@ -107,15 +82,9 @@ class Pixel {
     private $ajax_dom_elements = array();
 
     /**
-     * Stores the agent string and pixel id and registers the render hooks.
-     *
-     * @param string $agent_string The partner agent string.
-     * @param string $pixel_id     The Meta Pixel id.
+     * Registers the render hooks.
      */
-    public function __construct( $agent_string, $pixel_id ) {
-        $this->agent_string = $agent_string;
-        $this->pixel_id     = $pixel_id;
-
+    public function __construct() {
         add_action( 'wp_head', array( $this, 'initialize' ) );
         add_action( 'wp_footer', array( $this, 'print_out_pending_dom_elements' ), 99 );
         add_action( 'wp_footer', array( $this, 'print_out_ajax_dom_elements' ), 99 );
@@ -185,7 +154,7 @@ class Pixel {
     }
 
     /**
-     * Generates the fbq() JavaScript for a single event.
+     * Generates the browser queue JavaScript for a single event.
      *
      * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event              The event to render.
      * @param bool                                                     $include_script_tag Whether to wrap the output in a <script> tag. Default true.
@@ -196,10 +165,7 @@ class Pixel {
             return '';
         }
 
-        $agent_setup_code = $this->generate_agent_setup_script();
-        $fbq_for_events   = $this->generate_fbq_code_for_events( array( $event ) );
-
-        $result = $agent_setup_code . $fbq_for_events;
+        $result = $this->generate_queue_code_for_event( $event );
 
         if ( $include_script_tag ) {
             $result = sprintf( self::SCRIPT_TAG, $result );
@@ -209,7 +175,7 @@ class Pixel {
     }
 
     /**
-     * Generates the fbq() JavaScript for all queued events.
+     * Generates the browser queue JavaScript for all queued events.
      *
      * Flushes the queued browser events after generating the script.
      *
@@ -221,59 +187,17 @@ class Pixel {
             return '';
         }
 
-        $agent_setup_code = $this->generate_agent_setup_script();
-        $event_script     = '';
-        if ( FacebookSignalState::is_held() ) {
-            foreach ( $this->browser_events as $event ) {
-                $event_script .= $this->generate_queue_code_for_event( $event );
-            }
-        } else {
-            $event_script = $this->generate_fbq_code_for_events( $this->browser_events );
+        $result = '';
+        foreach ( $this->browser_events as $event ) {
+            $result .= $this->generate_queue_code_for_event( $event );
         }
         $this->flush_browser_events();
-
-        $result = $agent_setup_code . $event_script;
 
         if ( $include_script_tag ) {
             $result = sprintf( self::SCRIPT_TAG, $result );
         }
 
         return $result;
-    }
-
-    /**
-     * Generates the concatenated fbq() code for a list of events.
-     *
-     * Skips events whose event id has already been rendered to avoid duplicates.
-     *
-     * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event[] $events The events to render.
-     * @return string The concatenated fbq() code.
-     */
-    private function generate_fbq_code_for_events( $events ) {
-        $code      = '';
-        $event_ids = array();
-        foreach ( $events as $event ) {
-            $event_id = $event->getEventId();
-            if ( in_array( $event_id, $event_ids, true ) ) {
-                continue;
-            }
-            $code       .= $this->generate_fbq_for_event( $event );
-            $event_ids[] = $event_id;
-        }
-        return $code;
-    }
-
-    /**
-     * Generates the fbq() agent setup code.
-     *
-     * @return string The generated agent setup code.
-     */
-    private function generate_agent_setup_script() {
-        return sprintf(
-            self::FBQ_AGENT_CODE,
-            $this->agent_string,
-            $this->pixel_id
-        );
     }
 
     /**
@@ -318,83 +242,7 @@ class Pixel {
     }
 
     /**
-     * Generates the fbq() code for a single event.
-     *
-     * Uses 'track' for standard events and 'trackCustom' for custom events, and
-     * includes the normalized custom data and event id.
-     *
-     * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event The event to render.
-     * @return string The generated fbq() code.
-     */
-    private function generate_fbq_for_event( $event ) {
-        return sprintf(
-            self::FBQ_EVENT_CODE,
-            in_array( $event->getEventName(), self::NORMAL_EVENTS, true ) ?
-                self::TRACK : self::TRACK_CUSTOM,
-            $event->getEventName(),
-            wp_json_encode( self::get_normalized_custom_data( $event ), JSON_PRETTY_PRINT ),
-            $this->generate_event_options_code( $event )
-        );
-    }
-
-    /**
-     * Generates the fbq() options argument carrying the event id.
-     *
-     * An event rendered into a response a page cache may store is wrapped so
-     * that a stale cached copy fires without the id, which every visitor who
-     * received that copy would otherwise share. An event delivered by a
-     * request no cache stores, such as a form plugin's AJAX response, always
-     * keeps its id: it belongs to this visitor alone and pairs with the server
-     * event that carries it.
-     *
-     * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event The event to render.
-     * @return string The JavaScript expression for the options argument.
-     */
-    private function generate_event_options_code( $event ) {
-        $options = wp_json_encode(
-            array( self::EVENT_ID => $event->getEventId() ),
-            JSON_PRETTY_PRINT
-        );
-
-        if ( ! WordPressUtils::is_cacheable_response() ) {
-            return $options;
-        }
-
-        return sprintf( self::FBQ_CACHEABLE_OPTIONS_CODE, $options );
-    }
-
-    /**
-     * Render the pixel event
-     *
-     * @param mixed $event The array of events, each event is an
-     * array with the following keys:
-     *                      - event_name: the name of the event
-     *                      - event_id: the id of the event (optional)
-     *                      - custom_data: the custom data
-     * for the event (optional).
-     * @param bool  $include_script_tag Whether to wrap the
-     * generated code with a script tag.
-     *
-     * @return string The rendered pixel events
-     */
-    public function generate_queue_script_for_event(
-        $event,
-        $include_script_tag = true
-    ) {
-        if ( empty( $event ) ) {
-            return '';
-        }
-        $code   = $this->generate_agent_setup_script();
-        $result = $code . $this->generate_queue_code_for_event( $event );
-
-        if ( $include_script_tag ) {
-            $result = sprintf( self::SCRIPT_TAG, $result );
-        }
-        return $result;
-    }
-
-    /**
-     * Generates the FacebookSignal.queueEvent() JavaScript for a held event.
+     * Generates JavaScript that checks browser consent before sending.
      *
      * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event The event.
      * @return string The generated queue script.
@@ -412,7 +260,7 @@ class Pixel {
             $event->getEventName(),
             $normalized_custom_data,
             '',
-            null
+            ! in_array( $event->getEventName(), self::NORMAL_EVENTS, true )
         );
         $payload['event_time'] = $event->getEventTime();
 

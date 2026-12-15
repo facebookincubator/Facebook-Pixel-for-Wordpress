@@ -18,6 +18,7 @@
 namespace FacebookPixelPlugin\Tests\Core;
 
 use FacebookPixelPlugin\Core\ReleaseSignalsAjax;
+use FacebookPixelPlugin\Core\Signals;
 use FacebookPixelPlugin\Core\Capi;
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event;
 use FacebookPixelPlugin\Tests\FacebookWordpressTestBase;
@@ -29,6 +30,19 @@ use FacebookPixelPlugin\Tests\FacebookWordpressTestBase;
  * @preserveGlobalState disabled
  */
 final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
+  /**
+   * A consent cookie alone cannot authorize release; nonce rejection must
+   * happen before parsing the payload or invoking the CAPI transport.
+   */
+  public function testInvalidNonceCannotReleaseEvents() {
+    $_COOKIE[ Signals::COOKIE_NAME ] = Signals::STATE_ACTIVE;
+    \WP_Mock::userFunction( 'wp_verify_nonce', array( 'args' => array( '', Signals::NONCE_ACTION ), 'return' => false, 'times' => 1 ) );
+    \WP_Mock::userFunction( 'wp_send_json_error', array( 'args' => array( array( 'code' => 'invalid_nonce' ), 403 ), 'times' => 1 ) );
+    $capi = \Mockery::mock( Capi::class );
+    $capi->shouldNotReceive( 'send' );
+    ( new ReleaseSignalsAjax( $capi ) )->handle();
+  }
+
   /**
    * Test queued event validation rules.
    *
@@ -176,6 +190,8 @@ final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
     $this->assertTrue( ReleaseSignalsAjax::is_releasable_state( 'active' ) );
     $this->assertFalse( ReleaseSignalsAjax::is_releasable_state( 'held' ) );
     $this->assertFalse( ReleaseSignalsAjax::is_releasable_state( '' ) );
+    $this->assertFalse( ReleaseSignalsAjax::is_releasable_state( null ) );
+    $this->assertFalse( ReleaseSignalsAjax::is_releasable_state( 'other' ) );
   }
 
   /**

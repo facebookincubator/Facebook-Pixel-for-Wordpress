@@ -25,7 +25,6 @@ use FacebookPixelPlugin\Tests\FacebookWordpressTestBase;
 use FacebookPixelPlugin\Core\FacebookSignalState;
 use FacebookPixelPlugin\Core\Pixel;
 use FacebookPixelPlugin\Core\FacebookPluginConfig;
-use FacebookPixelPlugin\Core\FacebookWordpressOptions;
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event;
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\CustomData;
 
@@ -74,17 +73,6 @@ final class PixelTest extends FacebookWordpressTestBase {
     }
 
     /**
-     * Wraps rendered fbq() options the way Pixel does for markup a page cache
-     * may store: a stale cached copy fires without the event id.
-     *
-     * @param string $options The JSON options carrying the event id.
-     * @return string The guarded JavaScript expression.
-     */
-    private function cacheable_options( $options ) {
-        return '(window.FacebookSignal && FacebookSignal.isStalePage && FacebookSignal.isStalePage() ? {} : ' . $options . ')';
-    }
-
-    /**
      * Builds an event whose custom data already carries fb_integration_tracking
      * (as ServerEventFactory would bake it in at creation time).
      *
@@ -105,30 +93,26 @@ final class PixelTest extends FacebookWordpressTestBase {
     }
 
     /**
-     * Tests that a standard event renders an fbq('track', ...) call with the
+     * Tests that an active render emits consent-aware markup with the
      * event's custom data (including the baked-in fb_integration_tracking).
      *
      * @return void
      */
     public function testGenerateScriptForStandardEvent() {
         $this->mock_wp_functions();
-        FacebookWordpressOptions::set_version_info();
-        $agent_string = FacebookWordpressOptions::get_agent_string();
-        $pixel_id     = '1234';
 
-        $pixel = new Pixel( $agent_string, $pixel_id );
-        $event = $this->make_event( 'Lead', 'TestEventId' );
+        $pixel = new Pixel();
+        $event = $this->make_event( 'ViewContent', 'TestEventId' );
 
         $code = $pixel->generate_script_for_event( $event, true );
 
-        $expected = sprintf(
-            "<script type='text/javascript'>fbq('set', 'agent', window.FacebookSignal && FacebookSignal.tagAgent ? FacebookSignal.tagAgent('%1\$s') : '%1\$s', '%2\$s');fbq('track', 'Lead', {\"fb_integration_tracking\":\"Test\"}, %3\$s);</script>",
-            $agent_string,
-            $pixel_id,
-            $this->cacheable_options( '{"eventID":"TestEventId"}' )
-        );
-
-        $this->assertEquals( $expected, $code );
+        $this->assertStringContainsString( "<script type='text/javascript'>FacebookSignal.queueEvent(", $code );
+        $this->assertStringContainsString( '"event_name":"ViewContent"', $code );
+        $this->assertStringContainsString( '"is_custom":false', $code );
+        $this->assertStringContainsString( '"cacheable":true', $code );
+        $this->assertStringContainsString( '"fresh_event_id":true', $code );
+        $this->assertStringContainsString( '"fb_integration_tracking":"Test"', $code );
+        $this->assertStringNotContainsString( 'fbq(', $code );
     }
 
     /**
@@ -140,22 +124,16 @@ final class PixelTest extends FacebookWordpressTestBase {
      */
     public function testGenerateScriptKeepsEventIdForAjaxDeliveredEvent() {
         $this->mock_wp_functions( true, true );
-        FacebookWordpressOptions::set_version_info();
-        $agent_string = FacebookWordpressOptions::get_agent_string();
-        $pixel_id     = '1234';
 
-        $pixel = new Pixel( $agent_string, $pixel_id );
+        $pixel = new Pixel();
         $event = $this->make_event( 'Lead', 'TestEventId' );
 
         $code = $pixel->generate_script_for_event( $event, false );
 
-        $expected = sprintf(
-            "fbq('set', 'agent', window.FacebookSignal && FacebookSignal.tagAgent ? FacebookSignal.tagAgent('%1\$s') : '%1\$s', '%2\$s');fbq('track', 'Lead', {\"fb_integration_tracking\":\"Test\"}, {\"eventID\":\"TestEventId\"});",
-            $agent_string,
-            $pixel_id
-        );
-
-        $this->assertEquals( $expected, $code );
+        $this->assertStringContainsString( 'FacebookSignal.queueEvent(', $code );
+        $this->assertStringContainsString( '"event_id":"TestEventId"', $code );
+        $this->assertStringContainsString( '"cacheable":false', $code );
+        $this->assertStringNotContainsString( '<script', $code );
         $this->assertStringNotContainsString( 'isStalePage', $code );
     }
 
@@ -167,41 +145,32 @@ final class PixelTest extends FacebookWordpressTestBase {
      */
     public function testGenerateScriptKeepsEventIdForLoggedInVisitor() {
         $this->mock_wp_functions( false );
-        FacebookWordpressOptions::set_version_info();
 
-        $pixel = new Pixel( FacebookWordpressOptions::get_agent_string(), '1234' );
+        $pixel = new Pixel();
         $event = $this->make_event( 'Purchase', 'TestEventId' );
 
         $code = $pixel->generate_script_for_event( $event, true );
 
-        $this->assertStringContainsString( '{"eventID":"TestEventId"});', $code );
+        $this->assertStringContainsString( '"event_id":"TestEventId"', $code );
+        $this->assertStringContainsString( '"cacheable":false', $code );
         $this->assertStringNotContainsString( 'isStalePage', $code );
     }
 
     /**
-     * Tests that a non-standard event renders an fbq('trackCustom', ...) call.
+     * Tests that non-standard events are marked as custom.
      *
      * @return void
      */
     public function testGenerateScriptForCustomEvent() {
         $this->mock_wp_functions();
-        FacebookWordpressOptions::set_version_info();
-        $agent_string = FacebookWordpressOptions::get_agent_string();
-        $pixel_id     = '1234';
 
-        $pixel = new Pixel( $agent_string, $pixel_id );
+        $pixel = new Pixel();
         $event = $this->make_event( 'Custom', 'TestEventId' );
 
         $code = $pixel->generate_script_for_event( $event, true );
 
-        $expected = sprintf(
-            "<script type='text/javascript'>fbq('set', 'agent', window.FacebookSignal && FacebookSignal.tagAgent ? FacebookSignal.tagAgent('%1\$s') : '%1\$s', '%2\$s');fbq('trackCustom', 'Custom', {\"fb_integration_tracking\":\"Test\"}, %3\$s);</script>",
-            $agent_string,
-            $pixel_id,
-            $this->cacheable_options( '{"eventID":"TestEventId"}' )
-        );
-
-        $this->assertEquals( $expected, $code );
+        $this->assertStringContainsString( '"event_name":"Custom"', $code );
+        $this->assertStringContainsString( '"is_custom":true', $code );
     }
 
     /**
@@ -211,11 +180,8 @@ final class PixelTest extends FacebookWordpressTestBase {
      */
     public function testGenerateScriptForCustomData() {
         $this->mock_wp_functions();
-        FacebookWordpressOptions::set_version_info();
-        $agent_string = FacebookWordpressOptions::get_agent_string();
-        $pixel_id     = '1234';
 
-        $pixel       = new Pixel( $agent_string, $pixel_id );
+        $pixel       = new Pixel();
         $custom_data = ( new CustomData() )
             ->setCurrency( 'USD' )
             ->setValue( '30.00' );
@@ -223,43 +189,29 @@ final class PixelTest extends FacebookWordpressTestBase {
 
         $code = $pixel->generate_script_for_event( $event, true );
 
-        $expected = sprintf(
-            "<script type='text/javascript'>fbq('set', 'agent', window.FacebookSignal && FacebookSignal.tagAgent ? FacebookSignal.tagAgent('%1\$s') : '%1\$s', '%2\$s');fbq('track', 'Purchase', {\"value\":\"30.00\",\"currency\":\"usd\",\"fb_integration_tracking\":\"Test\"}, %3\$s);</script>",
-            $agent_string,
-            $pixel_id,
-            $this->cacheable_options( '{"eventID":"TestEventId"}' )
-        );
-
-        $this->assertEquals( $expected, $code );
+        $this->assertStringContainsString( '"value":"30.00"', $code );
+        $this->assertStringContainsString( '"currency":"usd"', $code );
     }
 
     /**
-     * Tests that multiple queued events are each rendered as their own fbq()
+     * Tests that multiple queued events are each rendered as their own queueEvent()
      * call by generate_script_for_tracked_events().
      *
      * @return void
      */
     public function testGenerateScriptForMultipleTrackedEvents() {
         $this->mock_wp_functions();
-        FacebookWordpressOptions::set_version_info();
-        $agent_string = FacebookWordpressOptions::get_agent_string();
-        $pixel_id     = '1234';
 
-        $pixel = new Pixel( $agent_string, $pixel_id );
+        $pixel = new Pixel();
         $pixel->enqueue( $this->make_event( 'Lead', 'TestEventId1' ) );
         $pixel->enqueue( $this->make_event( 'Lead', 'TestEventId2' ) );
 
         $code = $pixel->generate_script_for_tracked_events( true );
 
-        $expected = sprintf(
-            "<script type='text/javascript'>fbq('set', 'agent', window.FacebookSignal && FacebookSignal.tagAgent ? FacebookSignal.tagAgent('%1\$s') : '%1\$s', '%2\$s');fbq('track', 'Lead', {\"fb_integration_tracking\":\"Test\"}, %3\$s);fbq('track', 'Lead', {\"fb_integration_tracking\":\"Test\"}, %4\$s);</script>",
-            $agent_string,
-            $pixel_id,
-            $this->cacheable_options( '{"eventID":"TestEventId1"}' ),
-            $this->cacheable_options( '{"eventID":"TestEventId2"}' )
-        );
-
-        $this->assertEquals( $expected, $code );
+        $this->assertSame( 2, substr_count( $code, 'FacebookSignal.queueEvent(' ) );
+        $this->assertStringContainsString( '"event_id":"TestEventId1"', $code );
+        $this->assertStringContainsString( '"event_id":"TestEventId2"', $code );
+        $this->assertSame( '', $pixel->generate_script_for_tracked_events( true ) );
     }
 
     /**
@@ -271,12 +223,11 @@ final class PixelTest extends FacebookWordpressTestBase {
     public function testGenerateQueueScriptWhenHeld() {
         $this->mock_wp_functions();
         FacebookSignalState::hold();
-        FacebookWordpressOptions::set_version_info();
 
-        $pixel = new Pixel( FacebookWordpressOptions::get_agent_string(), '1234' );
+        $pixel = new Pixel();
         $event = $this->make_event( 'Lead', 'TestEventId' );
 
-        $code = $pixel->generate_queue_script_for_event( $event, true );
+        $code = $pixel->generate_script_for_event( $event, true );
 
         $this->assertStringContainsString( 'FacebookSignal.queueEvent(', $code );
         $this->assertStringContainsString( '"event_name":"Lead"', $code );
@@ -298,12 +249,11 @@ final class PixelTest extends FacebookWordpressTestBase {
     public function testGenerateQueueScriptMarksAjaxMarkupAsNotCacheable() {
         $this->mock_wp_functions( true, true );
         FacebookSignalState::hold();
-        FacebookWordpressOptions::set_version_info();
 
-        $pixel = new Pixel( FacebookWordpressOptions::get_agent_string(), '1234' );
+        $pixel = new Pixel();
         $event = $this->make_event( 'Lead', 'TestEventId' );
 
-        $code = $pixel->generate_queue_script_for_event( $event, false );
+        $code = $pixel->generate_script_for_event( $event, false );
 
         $this->assertStringContainsString( '"event_id":"TestEventId"', $code );
         $this->assertStringContainsString( '"cacheable":false', $code );
@@ -353,12 +303,11 @@ final class PixelTest extends FacebookWordpressTestBase {
     public function testGenerateQueueScriptWhenHeldWithoutScriptTag() {
         $this->mock_wp_functions();
         FacebookSignalState::hold();
-        FacebookWordpressOptions::set_version_info();
 
-        $pixel = new Pixel( FacebookWordpressOptions::get_agent_string(), '1234' );
+        $pixel = new Pixel();
         $event = $this->make_event( 'Purchase', 'TestEventId' );
 
-        $code = $pixel->generate_queue_script_for_event( $event, false );
+        $code = $pixel->generate_script_for_event( $event, false );
 
         $this->assertStringContainsString( 'FacebookSignal.queueEvent(', $code );
         $this->assertStringContainsString( '"event_name":"Purchase"', $code );
@@ -375,21 +324,13 @@ final class PixelTest extends FacebookWordpressTestBase {
     public function testGenerateScriptForMultipleTrackedEventsWhenHeld() {
         $this->mock_wp_functions();
         FacebookSignalState::hold();
-        FacebookWordpressOptions::set_version_info();
-        $agent_string = FacebookWordpressOptions::get_agent_string();
-        $pixel_id     = '1234';
 
-        $pixel = new Pixel( $agent_string, $pixel_id );
+        $pixel = new Pixel();
         $pixel->enqueue( $this->make_event( 'Lead', 'TestEventId1' ) );
         $pixel->enqueue( $this->make_event( 'Purchase', 'TestEventId2' ) );
 
         $code = $pixel->generate_script_for_tracked_events( true );
 
-        // Agent line rendered once from the injected config.
-        $this->assertStringContainsString(
-            sprintf( "fbq('set', 'agent', window.FacebookSignal && FacebookSignal.tagAgent ? FacebookSignal.tagAgent('%1\$s') : '%1\$s', '%2\$s');", $agent_string, $pixel_id ),
-            $code
-        );
         // One queueEvent per event, and no direct fbq() firing.
         $this->assertSame( 2, substr_count( $code, 'FacebookSignal.queueEvent(' ) );
         $this->assertStringContainsString( '"event_name":"Lead"', $code );

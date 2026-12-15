@@ -25,7 +25,7 @@ use Exception;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
-use FacebookPixelPlugin\Core\ServerEventFactory;
+use FacebookPixelPlugin\Utils\WordPressUtils;
 
 /**
  * Tracking facade for the signals subsystem.
@@ -125,7 +125,7 @@ class FacebookTrackingFacade {
         $this->pixel_id     = $active_pixel_id;
 
         $this->capi  = new Capi( new CircuitBreakerAwareSyncCapiSender( new Logger() ), new AsyncCapiSender() );
-        $this->pixel = new Pixel( $this->agent_string, $this->pixel_id );
+        $this->pixel = new Pixel();
     }
 
     /**
@@ -198,6 +198,7 @@ class FacebookTrackingFacade {
     /**
      * Sends the event to CAPI for the given server mode. When signals are held
      * on a front-end request the event is queued for later release instead.
+     * Cache warmups are not a visitor action and must not send CAPI.
      *
      * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event  The event.
      * @param string                                                   $server SERVER_SYNC, SERVER_ASYNC or SERVER_NONE.
@@ -209,7 +210,7 @@ class FacebookTrackingFacade {
             return;
         }
 
-        if ( self::SERVER_NONE === $server ) {
+        if ( self::SERVER_NONE === $server || WordPressUtils::is_cache_preload_request() ) {
             return;
         }
         if ( FacebookSignalState::should_suppress_frontend_send() ) {
@@ -255,26 +256,14 @@ class FacebookTrackingFacade {
     }
 
     /**
-     * Generates the browser Pixel script for an event: the queue script when
-     * signals are held, otherwise the normal fbq() script.
+     * Generates the Pixel script that checks consent in the browser.
      *
      * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event              The event.
      * @param bool                                                     $include_script_tag Whether to wrap the code in a <script> element.
      * @return string The generated Pixel script.
      */
     public function generate_pixel_code( $event, $include_script_tag ) {
-
-        if ( FacebookSignalState::is_held() ) {
-            return $this->pixel->generate_queue_script_for_event(
-                $event,
-                $include_script_tag
-            );
-        } else {
-            return $this->pixel->generate_script_for_event(
-                $event,
-                $include_script_tag
-            );
-        }
+        return $this->pixel->generate_script_for_event( $event, $include_script_tag );
     }
 
     /**

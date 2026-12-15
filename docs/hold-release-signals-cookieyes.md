@@ -195,6 +195,9 @@ add_filter(
     }
 );
 
+// Ensure the runtime cannot fall back to cached state if this bridge is missing.
+add_filter( 'facebook_signals_require_browser_consent', '__return_true' );
+
 /**
  * React when the visitor saves or changes their CookieYes choice.
  */
@@ -210,19 +213,22 @@ add_action(
     'use strict';
 
     function cookieYesAllowsAdvertising() {
-        if ( typeof window.getCkyConsent !== 'function' ) {
+        var match = document.cookie.match( /(?:^|;\s*)cookieyes-consent=([^;]*)/ );
+        var values = Object.create( null );
+        try {
+            decodeURIComponent( match ? match[1] : '' ).split( ',' ).forEach( function ( entry ) {
+                var colon = entry.indexOf( ':' );
+                if ( colon !== -1 ) {
+                    values[entry.slice( 0, colon ).trim()] = entry.slice( colon + 1 ).trim();
+                }
+            } );
+        } catch ( error ) {
             return false;
         }
-
-        var consent = window.getCkyConsent();
-
-        return !! (
-            consent &&
-            consent.isUserActionCompleted &&
-            consent.categories &&
-            consent.categories.advertisement
-        );
+        return values.action === 'yes' && values.advertisement === 'yes';
     }
+
+    window.FacebookSignal.setConsentProvider( cookieYesAllowsAdvertising );
 
     function reportError( action, error ) {
         if (
@@ -254,25 +260,21 @@ add_action(
         var api = window.fbwcsignal;
         var signal = window.FacebookSignal;
 
+        // An early CMP event is picked up by the synchronous provider at init.
+        if ( ! signal || ! signal._config || ! signal._config.ajaxUrl ) {
+            return;
+        }
+
         if (
-            ! api || ! signal ||
+            ! api ||
             typeof api.getState !== 'function' ||
             typeof api.hold !== 'function' ||
             typeof api.release !== 'function' ||
             typeof signal.hold !== 'function' ||
             typeof signal._held !== 'boolean' ||
-            ! signal._config || ! signal._config.ajaxUrl ||
             typeof window.fbq !== 'function'
         ) {
             reportError( 'update', new Error( 'Signal runtime or fbq is not ready.' ) );
-            // Avoid a reload loop if script blocking persists on a held page.
-            if (
-                ! allowed && api && typeof api.getState === 'function' &&
-                api.getState() !== 'held'
-            ) {
-                reloading = true;
-                reloadPage();
-            }
             return;
         }
 
@@ -341,9 +343,9 @@ Meta pixel for WordPress Hold/Release Signals for CookieYes
 
 Must-use plugins do not require activation.
 
-### 4. Bypass and clear cached pages
+### 4. Purge cached pages and verify the new markup
 
-Configure WordPress, server and CDN caches to bypass pages using this setup, then purge existing copies. An old cached page may contain signal initialization generated before installation; even newly cached HTML is unsafe for a visitor with no state cookie. See [Test cached pages](#test-cached-pages).
+Update the MU plugin and Meta pixel for WordPress together, then purge WordPress, server, CDN and optimized-script caches. Older HTML or JavaScript does not contain this consent gate. See [Test cached pages](#test-cached-pages).
 
 ## How the backend setup works
 
@@ -389,7 +391,7 @@ return $held
     || ! meta_pixel_for_wordpress_cookieyes_allows_advertising();
 ```
 
-This callback preserves `$held` **only at this PHP filter**. It does not coordinate other holds with JavaScript: browser initialization trusts the state cookie, and the release endpoint does not enforce this filter. The cookie is client-writable, not proof of consent. Do not combine this example with another consent bridge or assume another filter will veto a browser release.
+The release endpoint checks this filter as well as the state cookie and a valid nonce. The cookie is client-writable, not proof of consent. The browser checks the registered consent provider separately; do not combine this example with another consent bridge.
 
 ## How the browser setup works
 
@@ -413,15 +415,11 @@ The bridge listens for:
 cookieyes_consent_update
 ```
 
-When CookieYes dispatches that event, the bridge reads the current choice through:
-
-```js
-window.getCkyConsent();
-```
+Before Pixel initializes, and again when CookieYes dispatches a consent update, the bridge reads `cookieyes-consent` from the current browser. It requires both `action:yes` and `advertisement:yes`; absence, invalid encoding or denial holds delivery. `getCkyConsent()` is useful for diagnostics but is not required at startup.
 
 The bridge checks both `fbwcsignal.getState()` (the cookie) and `FacebookSignal._held` (the current browser runtime). The plugin writes the cookie before either AJAX request succeeds, so checking only the cookie would skip a retry after a failed release. `_held` and `_config` are implementation details; recheck them when upgrading the plugin.
 
-Repeated grants during a pending release are ignored. After a rejection, another consent-update event allowing Advertisement can retry; there is no automatic retry loop. An initial denial does not reload an already-held, idle runtime. The bridge listens for changes; it does not reconcile arbitrary cached HTML on startup.
+Repeated grants during a pending release are ignored. After a rejection, another consent-update event allowing Advertisement can retry; there is no automatic retry loop. An initial denial does not reload an already-held, idle runtime. The initial browser consent check applies to both cached and uncached pages.
 
 ### Releasing Signals
 
@@ -497,7 +495,7 @@ When a visitor disables the Advertisement category after signals were active:
 5. The integration reloads the page after the hold request finishes.
 6. The reloaded page begins with signals held.
 
-The reload starts a fresh, uncached page under the new choice. It cannot retract events that were sent before withdrawal.
+The reloaded page checks the browser’s current choice, even on a cache hit. It cannot retract events that were sent before withdrawal.
 
 ### The visitor grants permission again
 
@@ -535,7 +533,7 @@ Also confirm that `window.FacebookSignal` exists and `typeof window.fbq` is `fun
 
 Test real banner choices (grant, deny, withdraw and re-grant), not just manually dispatched events. Also test:
 
-- Block one `fbpix_set_pixel_signals` or `fbpix_release_signals` request. The cookie may read `active` while `_held` remains `true`. After fixing the error, dispatch another consent update through the banner; the bridge should retry. Expired nonces require a fresh uncached page, and refreshing loses the old queue.
+- Block one `fbpix_set_pixel_signals` or `fbpix_release_signals` request. The cookie may read `active` while `_held` remains `true`. After fixing the error, dispatch another consent update through the banner; the bridge should retry. An expired nonce triggers one uncached same-origin nonce refresh and one retry. A failed refresh or retry leaves signals held.
 - Delay release and withdraw before its response. The runtime must stay held when the old response arrives: no replay, no consent grant, and `wc_facebook_signals_state` still reads `held`. Any events that response lists as sent are dropped from the queue so they are not posted twice.
 - Submit each supported form/cart AJAX action while denied and check its **server** send path separately to confirm that no Conversions API event is sent.
 - Load with mismatched cookies: Advertisement allowed plus Meta `held`, and Advertisement denied plus Meta `active`. On uncached requests, PHP and the browser should follow the completed CookieYes choice.
@@ -554,13 +552,9 @@ The release endpoint's `success` and `sent_count` describe its processing of the
 
 ## Test cached pages
 
-**Serve these pages uncached. The visitor's consent state is resolved in PHP on every request, so pages that use this example must be excluded from full-page caching.** PHP does not run on a cache hit. In the current plugin, `FacebookSignal.init()` receives `held: false` and falls back to it when the browser has no state cookie. A cached first visit can therefore start active even if the cached HTML was produced while held. The bridge only listens for subsequent consent changes.
+Prime the page cache with an allowed visitor or a cache preloader. Open the cache hit in a new browser context with no consent choice. Verify that PageView and ViewContent are queued, not sent. Accept on the same page and confirm that those events replay without a reload. Also test the same cached HTML with denied and returning allowed visitors.
 
-To reproduce, prime a page cache, then open the cache hit in a fresh browser context with no signal-state cookie. Check the runtime and event requests before touching the banner. Also test HTML generated with permission served to a denied visitor, and the reverse. Never share cached `Set-Cookie` headers between visitors.
-
-HTML generated with permission contains direct Pixel calls. Served to a visitor who has not chosen, it can send events to Meta before the bridge holds and reloads the page.
-
-A rendered `held: true` alone would not solve every cross-visitor cache variant. Keep caching disabled for these pages rather than treating a single successful test or cache purge as a fix. Performance tools must also preserve the order of the helper, Pixel base code, initialization and bridge. The state-update endpoint uses a nonce that can expire in cached HTML.
+Do not cache `admin-ajax.php` or replay visitor-specific `Set-Cookie` headers from a full-page cache. Keep personalized pages out of shared caches. Preserve the order of the signal helper, the inline consent bridge and Pixel initialization. Bypass full-page caching for these pages if the cache or optimization tools cannot meet these conditions.
 
 ## Troubleshooting
 
@@ -575,7 +569,7 @@ A rendered `held: true` alone would not solve every cross-visitor cache variant.
 | Granting permission does not release events            | Check the two WordPress AJAX requests and the browser Console for a release error.                                                        |
 | Withdrawing permission does not reload                 | Confirm that CookieYes dispatches `cookieyes_consent_update` after the preference is saved.                                               |
 | The page repeatedly reloads                            | Check whether CookieYes saves the updated choice and whether `wc_facebook_signals_state` can be written.                                  |
-| An AJAX request returns `403`                          | Clear cached pages and check for an expired nonce or a missing signal-state cookie.                                                       |
+| An AJAX request returns `403`                          | Check whether nonce refresh succeeded and whether the server sees active consent.                                                       |
 | Events from an earlier page are missing                | Only eligible events from the current page can be released. Previous-page events are not recovered.                                       |
 | A Conversions API event is missing from Events Manager | Check the actual CAPI response or regular Events Manager activity. Server Test events requires separately configured `test_event_code`.   |
 
@@ -588,7 +582,7 @@ A rendered `held: true` alone would not solve every cross-visitor cache variant.
 - Release requests are rate limited (default threshold: 80 accepted events per IP in a five-minute window). A `429` is a failed release, not permission to assume delivery.
 - Calling `hold()` does not retract events already sent from an active page.
 - Existing Meta attribution cookies are not deleted when signals are held. Meta pixel for WordPress avoids setting new attribution cookies while held.
-- Visitors with JavaScript disabled may still register the basic Meta Pixel `noscript` PageView.
+- The plugin omits its `noscript` PageView for this setup because it cannot evaluate browser consent without JavaScript.
 - Backend, administrator and scheduled events are outside this flow.
 - If release fails because of a network or server error, held events may be lost when the visitor leaves or reloads the page.
 - Events sent directly through `fbq` or a separate Conversions API integration are outside this plugin's hold/release flow.
