@@ -234,11 +234,15 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
         $request    = ( new EventRequest( '1234' ) )->setHttpClient( $http );
         $sender     = new CircuitBreakerAwareSyncCapiSender( \Mockery::mock( Logger::class ) );
         $execute    = new \ReflectionMethod( $sender, 'execute_request' );
-        $execute->setAccessible( true );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $execute->setAccessible( true );
+        }
         $execute->invoke( $sender, $request );
 
         $create = new \ReflectionMethod( EventRequest::class, 'createBoundedApi' );
-        $create->setAccessible( true );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $create->setAccessible( true );
+        }
         $bounded_api = $create->invoke( $request );
         $options     = $bounded_api->getHttpClient()->getAdapter()->getOpts();
         $defaults    = $shared_api->getHttpClient()->getAdapter()->getOpts();

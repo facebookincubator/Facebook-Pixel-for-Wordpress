@@ -100,7 +100,9 @@ final class ServerEventAsyncTaskTest extends FacebookWordpressTestBase {
 
         // Inspect the exact body prepared for WP_Async_Task without invoking its HTTP sender.
         $body = new \ReflectionProperty( \WP_Async_Task::class, '_body_data' );
-        $body->setAccessible( true );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $body->setAccessible( true );
+        }
         $_POST = $body->getValue( $task );
         $this->assertSame( 4, $_POST['num_events'] );
         $this->run_postback( $task );
@@ -150,14 +152,18 @@ final class ServerEventAsyncTaskTest extends FacebookWordpressTestBase {
         $facade = \Mockery::mock( FacebookTrackingFacade::class )->makePartial();
         $facade->shouldReceive( 'is_enabled' )->andReturn( true );
         $property = new \ReflectionProperty( FacebookTrackingFacade::class, 'capi' );
-        $property->setAccessible( true );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $property->setAccessible( true );
+        }
         $property->setValue( $facade, $capi );
         return $facade;
     }
 
     private function run_postback( ServerEventAsyncTask $task ): void {
         $method = new \ReflectionMethod( ServerEventAsyncTask::class, 'run_action' );
-        $method->setAccessible( true );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $method->setAccessible( true );
+        }
         $method->invoke( $task );
     }
 }

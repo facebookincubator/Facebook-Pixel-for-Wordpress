@@ -320,8 +320,8 @@ final class PixelTest extends FacebookWordpressTestBase {
         $event = $this->make_event( 'Lead', 'cacheable-lead' )->setUserData( ( new UserData() )->setEmail( $email ) );
         FacebookSignalState::queue_event( $event );
 
-        $pixel = new Pixel( 'test-agent', '1234' );
-        $code  = $pixel->generate_queue_script_for_event( $event );
+        $pixel = new Pixel();
+        $code  = $pixel->generate_script_for_event( $event, false );
 
         $this->assertStringContainsString( '"cacheable":true', $code );
         $this->assertStringNotContainsString( '"user_data"', $code );

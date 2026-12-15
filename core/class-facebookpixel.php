@@ -178,8 +178,8 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
         $tracking_name,
         $with_script_tag
     ) {
-        $is_custom = ( new ReflectionClass( __CLASS__ ) )
-            ->getConstant( strtoupper( $event ) ) === false;
+        $is_custom = ! ( new ReflectionClass( __CLASS__ ) )
+            ->hasConstant( strtoupper( $event ) );
 
         if ( is_array( $param ) ) {
             $payload = self::build_queue_payload(
@@ -248,8 +248,8 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
         }
 
         if ( null === $is_custom ) {
-            $is_custom = ( new ReflectionClass( __CLASS__ ) )
-                ->getConstant( strtoupper( $event ) ) === false;
+            $is_custom = ! ( new ReflectionClass( __CLASS__ ) )
+                ->hasConstant( strtoupper( $event ) );
         }
 
         $payload = array(
