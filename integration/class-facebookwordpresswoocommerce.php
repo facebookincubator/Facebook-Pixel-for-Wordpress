@@ -23,6 +23,7 @@ namespace FacebookPixelPlugin\Integration;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
+use FacebookPixelPlugin\Core\CapiRetryQueue;
 use FacebookPixelPlugin\Core\FacebookPluginUtils;
 use FacebookPixelPlugin\Core\FacebookSignalState;
 use FacebookPixelPlugin\Core\ReleaseSignalsAjax;
@@ -97,6 +98,8 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
             40
         );
         add_action( 'facebook_pixel_released_event_sent', array( $this, 'mark_released_purchase_event' ) );
+        add_action( 'facebook_pixel_released_event_deferred', array( $this, 'remember_released_purchase_event' ) );
+        add_action( 'facebook_pixel_deferred_event_sent', array( $this, 'mark_deferred_purchase_event' ) );
 
         add_action(
             'woocommerce_after_single_product',
@@ -175,6 +178,13 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
         $id    = self::get_purchase_event_id( $order_id, $order );
         $event->setEventId( $id );
 
+        if ( $send_capi && (int) get_transient( self::PENDING_PURCHASE_KEY . $id ) && CapiRetryQueue::is_pending( $id ) ) {
+            $send_capi = false;
+            if ( ! $send_browser ) {
+                return;
+            }
+        }
+
         $held = FacebookSignalState::should_suppress_frontend_send();
         if ( $held && $send_browser && $send_capi && ! WordPressUtils::is_cacheable_response() ) {
             // Match consent-release receipts to a real order without trusting
@@ -192,6 +202,9 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
         $browser_queued = $send_browser && ! $held;
         $capi_sent      = ! empty( $result['success'] ) && ! empty( $result['events_received'] )
             && in_array( $id, $result['sent_event_ids'] ?? array(), true );
+        if ( in_array( $id, $result['deferred_event_ids'] ?? array(), true ) ) {
+            self::remember_deferred_order( $id, $order_id );
+        }
         if ( $browser_queued ) {
             $order->update_meta_data( self::PURCHASE_PIXEL_META, 'yes' );
         }
@@ -216,12 +229,49 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
     }
 
     /**
-     * Records a held Purchase after CAPI acknowledges it during release.
+     * Extends the verified order association when the release is durably queued.
+     *
+     * @param string $event_id The deferred event ID.
+     * @return void
+     */
+    public function remember_released_purchase_event( $event_id ) {
+        if ( 0 === strpos( $event_id, self::PURCHASE_EVENT_PREFIX ) ) {
+            $order_id = (int) get_transient( self::PENDING_PURCHASE_KEY . $event_id );
+            if ( $order_id ) {
+                self::remember_deferred_order( $event_id, $order_id );
+            }
+        }
+    }
+
+    /**
+     * Retains a deferred Purchase's association with its order.
+     *
+     * @param string $event_id The deferred event ID.
+     * @param int    $order_id The associated WooCommerce order ID.
+     * @return void
+     */
+    private static function remember_deferred_order( $event_id, $order_id ) {
+        set_transient( self::PENDING_PURCHASE_KEY . $event_id, (int) $order_id, CapiRetryQueue::RETENTION_SECONDS );
+    }
+
+    /**
+     * Marks only CAPI delivered; a background worker cannot observe the Pixel.
      *
      * @param string $event_id The acknowledged event ID.
      * @return void
      */
-    public function mark_released_purchase_event( $event_id ) {
+    public function mark_deferred_purchase_event( $event_id ) {
+        $this->mark_released_purchase_event( $event_id, false );
+    }
+
+    /**
+     * Records a Purchase after CAPI acknowledges it.
+     *
+     * @param string $event_id The acknowledged event ID.
+     * @param bool   $browser  Whether the release response also replays the Pixel.
+     * @return void
+     */
+    public function mark_released_purchase_event( $event_id, $browser = true ) {
         if ( 0 !== strpos( $event_id, self::PURCHASE_EVENT_PREFIX ) ) {
             return;
         }
@@ -235,10 +285,10 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
             return;
         }
 
-        // CAPI was acknowledged and the release response will replay the
-        // paired browser event. Skip both channels on future receipt loads.
         $order->update_meta_data( self::PURCHASE_CAPI_META, 'yes' );
-        $order->update_meta_data( self::PURCHASE_PIXEL_META, 'yes' );
+        if ( $browser ) {
+            $order->update_meta_data( self::PURCHASE_PIXEL_META, 'yes' );
+        }
         $order->save_meta_data();
         delete_transient( $key );
     }

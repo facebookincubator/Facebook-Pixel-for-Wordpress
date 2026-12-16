@@ -59,6 +59,7 @@ final class FacebookForWordpressHposTest extends FacebookWordpressTestBase {
         \WP_Mock::userFunction( 'update_option', array( 'return' => true ) );
         \WP_Mock::userFunction( 'set_transient', array( 'return' => true ) );
         \WP_Mock::userFunction( 'is_admin', array( 'return' => false ) );
+        \WP_Mock::userFunction( 'register_deactivation_hook', array() );
 
         $mocked_options = \Mockery::mock( 'alias:FacebookPixelPlugin\\Core\\FacebookWordpressOptions' );
         $mocked_options->shouldReceive( 'initialize' )->once();

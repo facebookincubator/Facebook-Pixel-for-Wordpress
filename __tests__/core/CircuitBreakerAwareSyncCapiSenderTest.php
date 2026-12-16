@@ -19,6 +19,7 @@
 
 namespace FacebookPixelPlugin\Tests\Core;
 
+use FacebookPixelPlugin\Core\CapiRetryQueue;
 use FacebookPixelPlugin\Core\CircuitBreakerAwareSyncCapiSender;
 use FacebookPixelPlugin\Core\FacebookCapiCircuitBreaker;
 use FacebookPixelPlugin\Core\Logger;
@@ -147,7 +148,7 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
 
     /**
      * @dataProvider transportFailures
-     * @param string $reason Redacted reason for the log.
+     * @param string $reason The simulated failure category.
      */
     public function testTransportFailurePausesSendsUntilCooldownExpires( $reason ) {
         $failure = new SdkException( 'synthetic secret', 28 );
@@ -175,15 +176,17 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
             )
         );
         $logger = \Mockery::mock( Logger::class );
-        $logger->shouldReceive( 'error' )->once()->with( '[Facebook Pixel for WordPress] CAPI batch dropped: ' . $reason . '; transport cooldown started.' );
-        $logger->shouldReceive( 'error' )->once()->with( '[Facebook Pixel for WordPress] CAPI batch dropped during transport cooldown.' );
-        $sender          = new FakeNetworkSyncCapiSender( $logger );
+        $queue  = \Mockery::mock( CapiRetryQueue::class );
+        $queue->shouldReceive( 'enqueue' )->times( 3 )->andReturn( array( 'synthetic-id' ) );
+        $sender          = new FakeNetworkSyncCapiSender( $logger, '', $queue );
         $sender->failure = $failure;
         $events          = array( ( new Event() )->setEventId( 'synthetic-id' ) );
 
-        $this->assertFalse( $sender->send( $events )['success'] );
-        $this->assertFalse( $sender->send( $events )['success'] );
-        $this->assertFalse( $sender->send( $events )['success'] );
+        $initial = $sender->send( $events );
+        $this->assertFalse( $initial['success'] );
+        $this->assertSame( array( 'synthetic-id' ), $initial['deferred_event_ids'] );
+        $this->assertSame( array( 'synthetic-id' ), $sender->send( $events )['deferred_event_ids'] );
+        $this->assertSame( array( 'synthetic-id' ), $sender->send( $events )['deferred_event_ids'] );
         $this->assertSame( 1, $sender->attempts );
 
         $cooling_down    = false;
@@ -250,6 +253,22 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
         $this->assertSame( 2, $options[ CURLOPT_TIMEOUT ] );
         $this->assertSame( 10, $defaults[ CURLOPT_CONNECTTIMEOUT ] );
         $this->assertSame( 60, $defaults[ CURLOPT_TIMEOUT ] );
+
+        // Only background jobs may use the longer budget; verify this against
+        // the same SDK-client options used by the real transport.
+        $background_request = ( new EventRequest( '1234' ) )->setHttpClient( $http );
+        $background         = new CircuitBreakerAwareSyncCapiSender( \Mockery::mock( Logger::class ), '', null, true );
+        $http->expects( 'executeRequest' )->with(
+            \Mockery::any(),
+            'POST',
+            \Mockery::on( static function ( $options ) { return 1 === $options[ CURLOPT_CONNECTTIMEOUT ] && 8 === $options[ CURLOPT_TIMEOUT ]; } ),
+            \Mockery::any(),
+            \Mockery::any()
+        )->andReturn( new EventResponse() );
+        $execute->invoke( $background, $background_request );
+        $background_api     = $create->invoke( $background_request );
+        $background_options = $background_api->getHttpClient()->getAdapter()->getOpts();
+        $this->assertSame( 8, $background_options[ CURLOPT_TIMEOUT ] );
 
         // A misbehaving upstream may return a 5xx status without a Graph error payload.
         $response = new Response();

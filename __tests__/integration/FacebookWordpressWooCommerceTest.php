@@ -171,9 +171,14 @@ final class FacebookWordpressWooCommerceTest extends FacebookWordpressTestBase {
     /**
      * Mocks the string/encoding functions the event serialization touches.
      *
+     * @param bool $mock_pending Whether to mock the default empty pending purchase store.
      * @return void
      */
-    private function mock_wp_functions() {
+    private function mock_wp_functions( $mock_pending = true ) {
+        if ( $mock_pending ) {
+            \WP_Mock::userFunction( 'get_transient', array( 'return' => false ) );
+        }
+        \WP_Mock::userFunction( 'wp_salt', array( 'return' => 'synthetic-site-salt' ) );
         \WP_Mock::userFunction(
             'sanitize_text_field',
             array(
@@ -374,7 +379,7 @@ final class FacebookWordpressWooCommerceTest extends FacebookWordpressTestBase {
         self::mockIsInternalUser( false );
         self::mockFacebookWordpressOptions();
         $this->mock_woocommerce_store();
-        $this->mock_wp_functions();
+        $this->mock_wp_functions( false );
         \WP_Mock::userFunction( 'wp_doing_ajax', array( 'return' => false ) );
         \WP_Mock::onFilter( 'facebook_signals_held' )->with( false )->reply( true );
         define( 'DONOTCACHEPAGE', true );

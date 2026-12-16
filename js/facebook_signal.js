@@ -617,12 +617,13 @@ window.FacebookSignal = window.FacebookSignal || {
   },
 
   _discardPostedEvents: function (postedEvents, data) {
-    // Drop only what the server says it sent. It caps and filters the batch,
-    // so a count would also drop events that never went out. With no id list,
-    // keep everything: a resend is deduplicated by event_id, a lost event is
-    // not recoverable.
+    // Drop only what the server sent or durably queued. A count would
+    // also drop events the server capped, filtered, or did not accept.
     var sentIds =
       data && Array.isArray(data.sent_event_ids) ? data.sent_event_ids : [];
+    if (data && Array.isArray(data.deferred_event_ids)) {
+      sentIds = sentIds.concat(data.deferred_event_ids);
+    }
     if (!sentIds.length) {
       return;
     }

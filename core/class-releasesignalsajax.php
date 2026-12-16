@@ -178,11 +178,13 @@ class ReleaseSignalsAjax {
         $this->restore_superglobal_value( '_COOKIE', '_fbp', $restore_cookie_fbp );
         $this->restore_superglobal_value( '_COOKIE', '_fbc', $restore_cookie_fbc );
 
-        $sent_event_ids = array();
+        $sent_event_ids     = array();
+        $deferred_event_ids = array();
         if ( ! empty( $events_to_send ) ) {
             $this->record_rate_limit_usage( count( $events_to_send ) );
-            $result         = $this->capi->send( $events_to_send, Capi::CAPI_SYNC );
-            $sent_event_ids = self::acknowledged_event_ids( $events_to_send, $result );
+            $result             = $this->capi->send( $events_to_send, Capi::CAPI_SYNC );
+            $sent_event_ids     = self::acknowledged_event_ids( $events_to_send, $result );
+            $deferred_event_ids = self::deferred_event_ids( $events_to_send, $result );
             foreach ( $sent_event_ids as $sent_event_id ) {
                 /**
                  * Fires when CAPI acknowledges a queued event after consent.
@@ -190,6 +192,10 @@ class ReleaseSignalsAjax {
                  * @param string $sent_event_id The event ID acknowledged by CAPI.
                  */
                 do_action( 'facebook_pixel_released_event_sent', $sent_event_id );
+            }
+            foreach ( $deferred_event_ids as $deferred_event_id ) {
+                // The browser will replay its side; the worker confirms CAPI separately.
+                do_action( 'facebook_pixel_released_event_deferred', $deferred_event_id );
             }
         }
 
@@ -207,15 +213,16 @@ class ReleaseSignalsAjax {
 
         wp_send_json_success(
             array(
-                'fbp'            => ServerEventFactory::get_fbp_value(),
-                'fbc'            => ServerEventFactory::get_fbc_value(),
-                'sent_count'     => count( $sent_event_ids ),
+                'fbp'                => ServerEventFactory::get_fbp_value(),
+                'fbc'                => ServerEventFactory::get_fbc_value(),
+                'sent_count'         => count( $sent_event_ids ),
                 // The browser drops exactly these from its queue. Events over the
                 // MAX_EVENTS cap, rejected by validate_event(), or whose delivery
                 // the transport did not confirm are not listed, so a later
                 // release can still deliver them.
-                'sent_event_ids' => $sent_event_ids,
-                'user_info'      => $user_info,
+                'sent_event_ids'     => $sent_event_ids,
+                'deferred_event_ids' => $deferred_event_ids,
+                'user_info'          => $user_info,
             )
         );
     }
@@ -264,6 +271,21 @@ class ReleaseSignalsAjax {
         }
 
         return array_values( array_intersect( self::get_event_ids( $events ), $sent ) );
+    }
+
+    /**
+     * Reports durable handoff separately from confirmed CAPI delivery.
+     *
+     * @param Event[]    $events Original submitted events.
+     * @param array|null $result Sender outcome.
+     * @return string[]
+     */
+    public static function deferred_event_ids( array $events, $result ) {
+        $ids = $result['deferred_event_ids'] ?? null;
+        if ( ! is_array( $ids ) ) {
+            return array();
+        }
+        return array_values( array_intersect( self::get_event_ids( $events ), array_filter( $ids, 'is_string' ) ) );
     }
 
     /**

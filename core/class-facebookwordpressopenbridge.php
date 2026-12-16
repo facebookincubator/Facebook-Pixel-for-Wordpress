@@ -69,7 +69,7 @@ class FacebookWordpressOpenBridge {
      * Class constructor.
      */
     public function __construct() {
-        $this->capi_sender = new CircuitBreakerAwareSyncCapiSender( new Logger() );
+        $this->capi_sender = new CircuitBreakerAwareSyncCapiSender( new Logger(), '', CapiRetryQueue::create() );
     }
 
     /**

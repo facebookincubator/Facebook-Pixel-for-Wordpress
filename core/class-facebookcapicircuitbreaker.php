@@ -49,28 +49,37 @@ class FacebookCapiCircuitBreaker {
     }
 
     /**
-     * Pause delivery after a cURL timeout or HTTP 5xx. Returns a safe reason
-     * for logging, or null when the failure does not warrant a cooldown.
+     * Classifies timeouts and upstream failures that may succeed on a retry.
+     * The storefront cooldown and the worker's backoff are independent.
      *
      * @param \Throwable $error The failure raised by the sender.
      * @return string|null
      */
-    public static function record_transport_failure( \Throwable $error ) {
+    public static function classify_transport_failure( \Throwable $error ) {
         $reason = null;
         if ( $error instanceof RequestException ) {
-            $status = $error->getHttpStatusCode();
+            $status = (int) $error->getHttpStatusCode();
             if ( $status >= 500 && $status < 600 ) {
                 $reason = 'upstream HTTP 5xx';
+            } elseif ( 429 === $status ) {
+                $reason = 'upstream rate limit';
             }
-        } elseif ( $error instanceof SdkException && 28 === $error->getCode() ) {
-            // CurlAdapter reports CURLE_OPERATION_TIMEDOUT as SDK error 28.
-            $reason = 'transport timeout';
-        }
-
-        if ( null !== $reason ) {
-            set_transient( self::TRANSPORT_COOLDOWN_TRANSIENT, true, self::TRANSPORT_COOLDOWN_SECONDS );
+        } elseif ( $error instanceof SdkException ) {
+            // DNS/connect errors, interrupted transfers and timeouts can recover.
+            if ( in_array( (int) $error->getCode(), array( 5, 6, 7, 18, 28, 52, 55, 56 ), true ) ) {
+                $reason = 'transport failure';
+            }
         }
         return $reason;
+    }
+
+    /**
+     * Limits new storefront attempts after a transient send failure.
+     *
+     * @return void
+     */
+    public static function start_transport_cooldown() {
+        set_transient( self::TRANSPORT_COOLDOWN_TRANSIENT, true, self::TRANSPORT_COOLDOWN_SECONDS );
     }
 
     /**

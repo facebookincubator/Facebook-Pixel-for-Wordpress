@@ -189,8 +189,9 @@ class FacebookServerSideEvent {
                 return null;
             }
 
-            $sender = new CircuitBreakerAwareSyncCapiSender( new Logger(), $test_event_code );
-            $result = $sender->send( array_values( $events ), true );
+            $retry_queue = empty( $test_event_code ) ? CapiRetryQueue::create() : null;
+            $sender      = new CircuitBreakerAwareSyncCapiSender( new Logger(), $test_event_code, $retry_queue );
+            $result      = $sender->send( array_values( $events ), true );
             unset( $result['sent_event_ids'] );
             return $result;
         } catch ( \Throwable $error ) {

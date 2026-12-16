@@ -33,15 +33,23 @@ defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
  * See AsyncCapiSender for the out-of-band (background) path.
  */
 class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
-    const CONNECT_TIMEOUT = 1;
-    const TOTAL_TIMEOUT   = 2;
+    const CONNECT_TIMEOUT          = 1;
+    const TOTAL_TIMEOUT            = 2;
+    const BACKGROUND_TOTAL_TIMEOUT = 8;
 
     /**
-     * Whether this sender has already logged a cooldown drop this request.
+     * Production deferred delivery, omitted for test sends and retries.
+     *
+     * @var CapiRetryQueue|null
+     */
+    private $retry_queue;
+
+    /**
+     * Whether this sender runs in a background worker.
      *
      * @var bool
      */
-    private $logged_cooldown_drop = false;
+    private $background;
 
     /**
      * Logger for CAPI send failures. Injected so it can be mocked in tests.
@@ -62,12 +70,16 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
      * Stores the test event code and the injected logger used to report CAPI
      * send failures.
      *
-     * @param Logger $logger          Logger for CAPI send failures.
-     * @param string $test_event_code Optional test event code.
+     * @param Logger              $logger          Logger for CAPI send failures.
+     * @param string              $test_event_code Optional test event code.
+     * @param CapiRetryQueue|null $retry_queue     Production deferred delivery, if enabled.
+     * @param bool                $background      Use the longer budget and bypass the storefront cooldown.
      */
-    public function __construct( Logger $logger, $test_event_code = '' ) {
+    public function __construct( Logger $logger, $test_event_code = '', ?CapiRetryQueue $retry_queue = null, $background = false ) {
         $this->logger          = $logger;
         $this->test_event_code = $test_event_code;
+        $this->retry_queue     = $retry_queue;
+        $this->background      = $background;
     }
 
     /**
@@ -79,23 +91,23 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
      *
      * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event[] $events           The events to send.
      * @param bool                                                       $already_filtered Whether the legacy caller already applied the send filter.
+     * @param string|null                                                $partner_agent    The original partner agent for a deferred batch.
      * @return array The send result: 'success' bool, plus 'events_received' on
      *               success or an 'error' payload on failure.
      */
-    public function send( $events, $already_filtered = false ) {
+    public function send( $events, $already_filtered = false, $partner_agent = null ) {
+        $this->last_sent_events = array();
         try {
             if ( ! FacebookCapiCircuitBreaker::is_send_allowed() ) {
-                return $this->send_failure( 'Connection invalid (circuit open)' );
+                return $this->send_failure( 'Connection invalid (circuit open)', 'auth_blocked' );
             }
-            if ( FacebookCapiCircuitBreaker::is_transport_cooling_down() ) {
-                if ( ! $this->logged_cooldown_drop ) {
-                    $this->logger->error( '[Facebook Pixel for WordPress] CAPI batch dropped during transport cooldown.' );
-                    $this->logged_cooldown_drop = true;
-                }
-                return $this->send_failure( 'Conversions API temporarily unavailable (transport cooldown)' );
+            $partner_agent = $partner_agent ?? $this->get_partner_agent( $events );
+            if ( ! $this->background && FacebookCapiCircuitBreaker::is_transport_cooling_down() ) {
+                $eligible = $already_filtered ? $events : apply_filters( 'before_conversions_api_event_sent', $events );
+                return $this->defer( $eligible, $partner_agent, 'Conversions API temporarily unavailable (transport cooldown)' );
             }
 
-            $response = $this->send_request( $events, $this->get_partner_agent( $events ), $this->test_event_code, $already_filtered );
+            $response = $this->send_request( $events, $partner_agent, $this->test_event_code, $already_filtered );
             if ( null === $response ) {
                 // The before_conversions_api_event_sent filter removed every
                 // event, so no request was made and there is no outcome to
@@ -115,10 +127,12 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
                 'sent_event_ids'  => $this->last_sent_event_ids(),
             );
         } catch ( \Throwable $error ) {
-            $transport_failure = FacebookCapiCircuitBreaker::record_transport_failure( $error );
+            $transport_failure = FacebookCapiCircuitBreaker::classify_transport_failure( $error );
             if ( null !== $transport_failure ) {
-                $this->logger->error( '[Facebook Pixel for WordPress] CAPI batch dropped: ' . $transport_failure . '; transport cooldown started.' );
-                return $this->send_failure( 'Conversions API temporarily unavailable' );
+                if ( ! $this->background ) {
+                    FacebookCapiCircuitBreaker::start_transport_cooldown();
+                }
+                return $this->defer( $this->last_sent_events, $partner_agent, 'Conversions API temporarily unavailable' );
             }
 
             if ( $error instanceof \Exception ) {
@@ -130,6 +144,7 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
             }
             return array(
                 'success' => false,
+                'status'  => FacebookCapiCircuitBreaker::is_tripped() ? 'auth_blocked' : ( $error instanceof RequestException ? 'rejected' : 'failed' ),
                 'error'   => $this->build_error_payload( $error ),
             );
         }
@@ -142,19 +157,47 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
      * @return \FacebookPixelPlugin\FacebookAds\Object\ServerSide\EventResponse
      */
     protected function execute_request( EventRequest $request ) {
-        $request->setTimeouts( self::CONNECT_TIMEOUT, self::TOTAL_TIMEOUT );
+        $request->setTimeouts( self::CONNECT_TIMEOUT, $this->background ? self::BACKGROUND_TOTAL_TIMEOUT : self::TOTAL_TIMEOUT );
         return parent::execute_request( $request );
+    }
+
+    /**
+     * Hands the already filtered payload to the durable queue on a transient failure.
+     *
+     * @param array  $events  Events eligible to send.
+     * @param string $agent   Original request partner agent.
+     * @param string $message Safe failure reason.
+     * @return array
+     */
+    private function defer( $events, $agent, $message ) {
+        $result = $this->send_failure( $message, 'retryable' );
+        if ( $this->background && ! $this->retry_queue ) {
+            return $result;
+        }
+        if ( $this->retry_queue && empty( $this->test_event_code ) && is_array( $events ) && $events ) {
+            try {
+                $result['deferred_event_ids'] = $this->retry_queue->enqueue( $events, $agent );
+            } catch ( \Throwable $error ) {
+                $result['deferred_event_ids'] = array();
+            }
+            if ( count( $result['deferred_event_ids'] ) < count( $events ) ) {
+                $this->logger->error( '[Facebook Pixel for WordPress] CAPI retry queue could not accept all events.' );
+            }
+        }
+        return $result;
     }
 
     /**
      * Returns a failed send with a fixed message and no request details.
      *
      * @param string $message Safe failure reason.
+     * @param string $status  Machine-readable failure category.
      * @return array
      */
-    private function send_failure( $message ) {
+    private function send_failure( $message, $status ) {
         return array(
             'success' => false,
+            'status'  => $status,
             'error'   => array(
                 'message' => $message,
                 'code'    => 0,
