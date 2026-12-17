@@ -3,8 +3,8 @@
  * Facebook Pixel Plugin FacebookCapiCircuitBreaker class.
  *
  * Half-open circuit breaker for Conversions API calls.
- * Detects OAuth/permission errors, blocks calls while the token
- * is known-bad, and periodically retries to self-heal.
+ * Detects invalid-token and permission errors, blocks calls while
+ * the token is known-bad, and periodically retries to self-heal.
  *
  * @package FacebookPixelPlugin
  */
@@ -24,8 +24,6 @@
 namespace FacebookPixelPlugin\Core;
 
 use FacebookPixelPlugin\FacebookAds\Exception\Exception as SdkException;
-use FacebookPixelPlugin\FacebookAds\Http\Exception\AuthorizationException;
-use FacebookPixelPlugin\FacebookAds\Http\Exception\PermissionException;
 use FacebookPixelPlugin\FacebookAds\Http\Exception\RequestException;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
@@ -91,6 +89,41 @@ class FacebookCapiCircuitBreaker {
     }
 
     /**
+     * Graph API error codes that mean the access token is invalid,
+     * expired or revoked: 102 (API Session) and 190 (Access token has
+     * expired).
+     *
+     * @var int[]
+     */
+    const INVALID_TOKEN_CODES = array( 102, 190 );
+
+    /**
+     * Graph API authentication error subcodes: 458 App Not Installed,
+     * 459 User Checkpointed, 460 Password Changed, 463 Expired,
+     * 464 Unconfirmed User, 467 Invalid Access Token.
+     *
+     * @var int[]
+     */
+    const INVALID_TOKEN_SUBCODES = array( 458, 459, 460, 463, 464, 467 );
+
+    /**
+     * Graph API subcode that, with code 100, means the pixel in the
+     * request path does not exist or the token cannot reach it. Every
+     * event fails the same way until the merchant reconnects.
+     *
+     * @var int
+     */
+    const UNREACHABLE_PIXEL_SUBCODE = 33;
+
+    /**
+     * Error subcode that is never treated as a credential failure,
+     * because it may self-resolve without merchant action.
+     *
+     * @var int
+     */
+    const IGNORED_SUBCODE = 452;
+
+    /**
      * Checks whether sending is allowed right now.
      *
      * Returns true when the circuit is closed (no error) or
@@ -137,7 +170,14 @@ class FacebookCapiCircuitBreaker {
 
     /**
      * Inspects an exception and trips the circuit breaker if it
-     * indicates an auth or permission error.
+     * indicates that the access token is invalid or lacks permission.
+     *
+     * The decision uses the Graph API error code and subcode, not the
+     * SDK exception class. The SDK returns AuthorizationException for
+     * code 100 (invalid parameter) and for any error typed
+     * OAuthException, which includes rate limits and errors caused by
+     * a single malformed event; none of those should switch off the
+     * Conversions API for the whole site.
      *
      * Subcode 452 (session mismatch) is exempt because it may
      * self-resolve without merchant action.
@@ -146,14 +186,39 @@ class FacebookCapiCircuitBreaker {
      * @return void
      */
     public static function record_exception( \Exception $e ) {
-        if ( $e instanceof AuthorizationException ) {
-            if ( 452 === $e->getErrorSubcode() ) {
-                return;
-            }
-            self::trip();
-        } elseif ( $e instanceof PermissionException ) {
+        if ( ! $e instanceof RequestException ) {
+            return;
+        }
+        $code    = (int) $e->getCode();
+        $subcode = (int) $e->getErrorSubcode();
+        if ( self::IGNORED_SUBCODE === $subcode ) {
+            return;
+        }
+        if ( self::is_credential_failure( $code, $subcode ) ) {
             self::trip();
         }
+    }
+
+    /**
+     * Whether a Graph API error means the access token is invalid,
+     * expired or revoked, lacks a permission the call needs, or cannot
+     * reach the pixel.
+     *
+     * @param int $code    The Graph API error code.
+     * @param int $subcode The Graph API error subcode, or 0 if none.
+     * @return bool
+     */
+    private static function is_credential_failure( $code, $subcode ) {
+        if ( in_array( $code, self::INVALID_TOKEN_CODES, true )
+            || in_array( $subcode, self::INVALID_TOKEN_SUBCODES, true )
+        ) {
+            return true;
+        }
+        if ( 100 === $code && self::UNREACHABLE_PIXEL_SUBCODE === $subcode ) {
+            return true;
+        }
+        // 10: API Permission Denied. 200-299: API Permission.
+        return 10 === $code || ( $code >= 200 && $code <= 299 );
     }
 
     /**
