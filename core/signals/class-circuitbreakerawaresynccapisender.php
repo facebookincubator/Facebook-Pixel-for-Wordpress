@@ -33,9 +33,12 @@ defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
  * See AsyncCapiSender for the out-of-band (background) path.
  */
 class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
-    const CONNECT_TIMEOUT          = 1;
-    const TOTAL_TIMEOUT            = 2;
-    const BACKGROUND_TOTAL_TIMEOUT = 8;
+    const CONNECT_TIMEOUT = 1;
+    const TOTAL_TIMEOUT   = 2;
+    // Background retries hold no visitor, so they can wait for a slow
+    // connection or TLS handshake and a slow reply to a full batch.
+    const BACKGROUND_CONNECT_TIMEOUT = 5;
+    const BACKGROUND_TOTAL_TIMEOUT   = 15;
 
     /**
      * Production deferred delivery, omitted for test sends and retries.
@@ -151,13 +154,18 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
     }
 
     /**
-     * Executes a CAPI request with a short in-request network budget.
+     * Executes a CAPI request with a short in-request network budget, or the
+     * longer background budget for retries.
      *
      * @param EventRequest $request The request to execute.
      * @return \FacebookPixelPlugin\FacebookAds\Object\ServerSide\EventResponse
      */
     protected function execute_request( EventRequest $request ) {
-        $request->setTimeouts( self::CONNECT_TIMEOUT, $this->background ? self::BACKGROUND_TOTAL_TIMEOUT : self::TOTAL_TIMEOUT );
+        if ( $this->background ) {
+            $request->setTimeouts( self::BACKGROUND_CONNECT_TIMEOUT, self::BACKGROUND_TOTAL_TIMEOUT );
+        } else {
+            $request->setTimeouts( self::CONNECT_TIMEOUT, self::TOTAL_TIMEOUT );
+        }
         return parent::execute_request( $request );
     }
 
@@ -181,7 +189,9 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
                 $result['deferred_event_ids'] = array();
             }
             if ( count( $result['deferred_event_ids'] ) < count( $events ) ) {
-                $this->logger->error( '[Facebook Pixel for WordPress] CAPI retry queue could not accept all events.' );
+                // During an outage this happens on every request; the queue
+                // logs it once until it empties.
+                $this->retry_queue->report_refused();
             }
         }
         return $result;

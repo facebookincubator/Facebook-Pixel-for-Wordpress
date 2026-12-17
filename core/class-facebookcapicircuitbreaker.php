@@ -58,8 +58,16 @@ class FacebookCapiCircuitBreaker {
     public static function classify_transport_failure( \Throwable $error ) {
         $reason = null;
         if ( $error instanceof RequestException ) {
+            // Checked by Graph error code: rate limits arrive as HTTP 400,
+            // often typed OAuthException, which the SDK reports as an
+            // authorization error even though the connection is fine.
+            $code   = (int) $error->getCode();
             $status = (int) $error->getHttpStatusCode();
-            if ( $status >= 500 && $status < 600 ) {
+            if ( in_array( $code, array( 4, 17, 32, 341, 613 ), true ) ) {
+                $reason = 'upstream rate limit';
+            } elseif ( in_array( $code, array( 1, 2 ), true ) ) {
+                $reason = 'upstream server error';
+            } elseif ( $status >= 500 && $status < 600 ) {
                 $reason = 'upstream HTTP 5xx';
             } elseif ( 429 === $status ) {
                 $reason = 'upstream rate limit';

@@ -152,11 +152,17 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
      */
     public function testTransportFailurePausesSendsUntilCooldownExpires( $reason ) {
         $failure = new SdkException( 'synthetic secret', 28 );
-        if ( 'upstream HTTP 5xx' === $reason ) {
+        $graph   = array(
+            'upstream HTTP 5xx'     => array( 503, '{"error":{"message":"synthetic secret"}}' ),
+            'graph throttle'        => array( 400, '{"error":{"message":"synthetic secret","code":4,"type":"OAuthException"}}' ),
+            'graph rate limit'      => array( 400, '{"error":{"message":"synthetic secret","code":613}}' ),
+            'graph temporary error' => array( 400, '{"error":{"message":"synthetic secret","code":2,"is_transient":true}}' ),
+        );
+        if ( isset( $graph[ $reason ] ) ) {
             $response = new Response();
-            $response->setStatusCode( 503 );
-            $response->setBody( '{"error":{"message":"synthetic secret"}}' );
-            $failure = new RequestException( $response );
+            $response->setStatusCode( $graph[ $reason ][0] );
+            $response->setBody( $graph[ $reason ][1] );
+            $failure = RequestException::create( $response );
         }
         self::mockFacebookWordpressOptions();
         $api = \Mockery::mock( 'alias:FacebookPixelPlugin\FacebookAds\Api' );
@@ -195,11 +201,36 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
         $this->assertSame( 2, $sender->attempts );
     }
 
+    public function testRefusedEventsAreReportedToTheQueueInsteadOfLoggedPerRequest() {
+        self::mockFacebookWordpressOptions();
+        $key = FacebookCapiCircuitBreaker::TRANSPORT_COOLDOWN_TRANSIENT;
+        \WP_Mock::userFunction(
+            'get_transient',
+            array( 'return' => static function ( $name ) use ( $key ) { return $key === $name; } )
+        );
+        $logger = \Mockery::mock( Logger::class );
+        $logger->shouldNotReceive( 'error' );
+        $queue = \Mockery::mock( CapiRetryQueue::class );
+        $queue->shouldReceive( 'enqueue' )->twice()->andReturn( array(), array( 'kept-id' ) );
+        $queue->shouldReceive( 'report_refused' )->once();
+        $sender = new FakeNetworkSyncCapiSender( $logger, '', $queue );
+
+        $refused = $sender->send( array( ( new Event() )->setEventId( 'refused-id' ) ) );
+        $kept    = $sender->send( array( ( new Event() )->setEventId( 'kept-id' ) ) );
+
+        $this->assertSame( array(), $refused['deferred_event_ids'] );
+        $this->assertSame( array( 'kept-id' ), $kept['deferred_event_ids'] );
+        $this->assertSame( 0, $sender->attempts );
+    }
+
     /** @return array Test cases for transport failures. */
     public function transportFailures() {
         return array(
-            'timeout' => array( 'transport timeout' ),
-            '5xx'     => array( 'upstream HTTP 5xx' ),
+            'timeout'        => array( 'transport timeout' ),
+            '5xx'            => array( 'upstream HTTP 5xx' ),
+            'throttle'       => array( 'graph throttle' ),
+            'rate limit'     => array( 'graph rate limit' ),
+            'temporary 400'  => array( 'graph temporary error' ),
         );
     }
 
@@ -261,14 +292,15 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
         $http->expects( 'executeRequest' )->with(
             \Mockery::any(),
             'POST',
-            \Mockery::on( static function ( $options ) { return 1 === $options[ CURLOPT_CONNECTTIMEOUT ] && 8 === $options[ CURLOPT_TIMEOUT ]; } ),
+            \Mockery::on( static function ( $options ) { return 5 === $options[ CURLOPT_CONNECTTIMEOUT ] && 15 === $options[ CURLOPT_TIMEOUT ]; } ),
             \Mockery::any(),
             \Mockery::any()
         )->andReturn( new EventResponse() );
         $execute->invoke( $background, $background_request );
         $background_api     = $create->invoke( $background_request );
         $background_options = $background_api->getHttpClient()->getAdapter()->getOpts();
-        $this->assertSame( 8, $background_options[ CURLOPT_TIMEOUT ] );
+        $this->assertSame( 5, $background_options[ CURLOPT_CONNECTTIMEOUT ] );
+        $this->assertSame( 15, $background_options[ CURLOPT_TIMEOUT ] );
 
         // A misbehaving upstream may return a 5xx status without a Graph error payload.
         $response = new Response();

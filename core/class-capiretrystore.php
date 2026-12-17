@@ -27,8 +27,22 @@ defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
  * scoped to the given Pixel ID. The settings lifecycle must call clear() on a
  * destination change or disconnect; a stale caller must not evict a different
  * destination's rows. Expired entries are reclaimed on access to the option.
+ *
+ * Each row carries a priority. When the queue is full, a new row may evict
+ * rows of the same destination: lower-priority rows first, then older rows of
+ * its own priority. Low-priority rows never evict, so a long outage doesn't
+ * rewrite the whole option for every page view.
  */
 class CapiRetryStore {
+    const PRIORITY_LOW    = 0;
+    const PRIORITY_MEDIUM = 1;
+    const PRIORITY_HIGH   = 2;
+
+    /**
+     * Autoloaded option holding when a refused event was last logged.
+     */
+    const REFUSAL_KEY = 'facebook_pixel_capi_retry_refusal_logged';
+
     private const QUEUE_KEY      = 'facebook_pixel_capi_retry_queue';
     private const LEASE_KEY      = 'facebook_pixel_capi_retry_leases';
     private const ROW_TTL        = 3600;
@@ -37,17 +51,19 @@ class CapiRetryStore {
     private const MAX_BYTES      = 262144;
     private const MAX_ROW_BYTES  = 32768;
     private const MAX_LEASES     = 64;
-    private const BATCH_SIZE     = 30;
+    private const READ_LIMIT     = self::MAX_ROWS;
     private const WRITE_ATTEMPTS = 5;
     private const JSON_FLAGS     = JSON_PRESERVE_ZERO_FRACTION;
 
     /**
      * Appends rows in input order, retaining the original payload on duplicate.
-     * A full queue rejects new rows instead of evicting accepted rows.
+     * A row that does not fit evicts lower-priority rows of the same destination,
+     * then older rows of its own priority; a low-priority row is rejected instead.
      *
      * @param string|int $pixel_id Destination Pixel ID.
-     * @param array      $rows     Rows containing a stable ID and array payload.
-     * @return string[] Distinct accepted IDs, in input order.
+     * @param array      $rows     Rows containing a stable ID, array payload and
+     *                             optional PRIORITY_* value (default low).
+     * @return string[] Distinct IDs stored after this call, in input order.
      */
     public function add( $pixel_id, array $rows ): array {
         $pixel_id = $this->identifier( $pixel_id, 128 );
@@ -71,13 +87,12 @@ class CapiRetryStore {
                         $accepted[ $id ] = $id;
                         continue;
                     }
-                    if ( count( $entries ) >= self::MAX_ROWS ) {
-                        continue;
-                    }
-                    $entry = array(
+                    $priority = self::priority( $row );
+                    $entry    = array(
                         'pixel_id'   => $pixel_id,
                         'id'         => $id,
                         'payload'    => $row['payload'],
+                        'priority'   => $priority,
                         'expires_at' => $now + self::ROW_TTL,
                         'revision'   => $revision,
                     );
@@ -86,12 +101,19 @@ class CapiRetryStore {
                     if ( false === $json || strlen( $json ) > self::MAX_ROW_BYTES ) {
                         continue;
                     }
-                    $additional = strlen( $json ) + ( $entries ? 1 : 0 );
-                    if ( $bytes + $additional > self::MAX_BYTES ) {
+                    $evict = $this->room_for( $entries, $bytes, $pixel_id, $priority, strlen( $json ) );
+                    if ( null === $evict ) {
                         continue;
                     }
+                    foreach ( $evict as $index ) {
+                        // Removing one of n entries also removes a separator when n > 1.
+                        $bytes -= self::entry_bytes( $entries[ $index ] ) + ( count( $entries ) > 1 ? 1 : 0 );
+                        unset( $existing[ $entries[ $index ]['id'] ], $accepted[ $entries[ $index ]['id'] ] );
+                        unset( $entries[ $index ] );
+                    }
+                    $entries         = array_values( $entries );
+                    $bytes          += strlen( $json ) + ( $entries ? 1 : 0 );
                     $entries[]       = json_decode( $json, true, 64 );
-                    $bytes          += $additional;
                     $existing[ $id ] = true;
                     $accepted[ $id ] = $id;
                 }
@@ -122,35 +144,76 @@ class CapiRetryStore {
     }
 
     /**
-     * Gets the oldest live retry batch for one destination.
+     * Gets one destination's live rows, highest priority first and oldest
+     * first within a priority. Expired rows are pruned on the way; when that
+     * write loses, the rows are still read from a fresh snapshot.
      *
      * @param string|int $pixel_id Destination Pixel ID.
-     * @return array[] Rows with id and payload keys.
+     * @return array[]|null Rows with id, payload and revision keys, or null
+     *                      when the database could not be read.
      */
-    public function read( $pixel_id ): array {
+    public function read( $pixel_id ): ?array {
         $pixel_id = $this->identifier( $pixel_id, 128 );
         if ( null === $pixel_id ) {
             return array();
         }
 
-        return $this->mutate(
+        $batch = $this->mutate(
             self::QUEUE_KEY,
             static function ( array $entries ) use ( $pixel_id ) {
-                $batch = array();
-                foreach ( $entries as $entry ) {
-                    if ( $pixel_id === $entry['pixel_id'] ) {
-                        $batch[] = array(
-                            'id'      => $entry['id'],
-                            'payload' => $entry['payload'],
-                        );
-                        if ( count( $batch ) >= self::BATCH_SIZE ) {
-                            break;
-                        }
-                    }
-                }
-                return array( $entries, $batch );
+                return array( $entries, self::ranked( $entries, $pixel_id ) );
             }
-        ) ?? array();
+        );
+        if ( null !== $batch ) {
+            return $batch;
+        }
+        $snapshot = $this->snapshot( self::QUEUE_KEY );
+        if ( false === $snapshot ) {
+            return null;
+        }
+        $entries = null === $snapshot ? array() : ( $this->decode_entries( $snapshot->option_value ) ?? array() );
+        return self::ranked( $this->live_entries( $entries, time(), self::QUEUE_KEY ), $pixel_id );
+    }
+
+    /**
+     * Claims the right to log a refused event, at most once per interval.
+     * Concurrent requests race on one insert or compare-and-swap, so only
+     * one of them wins. The option is autoloaded, so callers can check it
+     * with get_option() first at no cost.
+     *
+     * @param int $interval Seconds before the claim can be taken again.
+     * @return bool Whether this caller won the claim.
+     */
+    public function claim_refusal_log( int $interval ): bool {
+        global $wpdb;
+        $snapshot = $this->snapshot( self::REFUSAL_KEY );
+        if ( false === $snapshot ) {
+            return false;
+        }
+        $now = time();
+        if ( null === $snapshot ) {
+            $sql = $wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'yes')",
+                self::REFUSAL_KEY,
+                (string) $now
+            );
+        } elseif ( (int) $snapshot->option_value > $now - $interval ) {
+            return false;
+        } else {
+            $sql = $wpdb->prepare(
+                "UPDATE {$wpdb->options} SET option_value = %s
+                WHERE option_name = %s AND option_id = %d AND CAST(option_value AS BINARY) = %s",
+                (string) $now,
+                self::REFUSAL_KEY,
+                (int) $snapshot->option_id,
+                $snapshot->option_value
+            );
+        }
+        if ( 1 !== $this->execute( $sql ) ) {
+            return false;
+        }
+        $this->invalidate( self::REFUSAL_KEY, true );
+        return true;
     }
 
     /**
@@ -175,32 +238,37 @@ class CapiRetryStore {
     }
 
     /**
-     * Removes acknowledged IDs only for the specified destination.
+     * Removes acknowledged IDs only for the specified destination. With
+     * revisions, a row is removed only if it is still the version that was
+     * read: an event evicted and queued again in the meantime stays.
      *
-     * @param string|int $pixel_id Destination Pixel ID.
-     * @param array      $ids      Acknowledged event IDs.
+     * @param string|int $pixel_id  Destination Pixel ID.
+     * @param array      $ids       Acknowledged event IDs.
+     * @param array      $revisions Optional revision per event ID, from read().
+     * @return bool False when the queue could not be written.
      */
-    public function delete( $pixel_id, array $ids ): void {
+    public function delete( $pixel_id, array $ids, array $revisions = array() ): bool {
         $pixel_id = $this->identifier( $pixel_id, 128 );
         if ( null === $pixel_id || ! $ids ) {
-            return;
+            return true;
         }
         $wanted = array();
         foreach ( $ids as $id ) {
             $id = $this->identifier( $id, 255 );
             if ( null !== $id ) {
-                $wanted[ $id ] = true;
+                $wanted[ $id ] = isset( $revisions[ $id ] ) && is_string( $revisions[ $id ] ) && '' !== $revisions[ $id ] ? $revisions[ $id ] : null;
             }
         }
         $observed = null;
-        $this->mutate(
+        return null !== $this->mutate(
             self::QUEUE_KEY,
             static function ( array $entries ) use ( $pixel_id, $wanted, &$observed ) {
                 // On CAS conflict do not delete a concurrently requeued row.
                 if ( null === $observed ) {
                     $observed = array();
                     foreach ( $entries as $entry ) {
-                        if ( $pixel_id === $entry['pixel_id'] && isset( $wanted[ $entry['id'] ] ) ) {
+                        if ( $pixel_id === $entry['pixel_id'] && array_key_exists( $entry['id'], $wanted )
+                            && ( null === $wanted[ $entry['id'] ] || ( $entry['revision'] ?? null ) === $wanted[ $entry['id'] ] ) ) {
                             $observed[ $entry['id'] ] = $entry;
                         }
                     }
@@ -211,9 +279,85 @@ class CapiRetryStore {
                         $kept[] = $entry;
                     }
                 }
-                return array( $kept, null );
+                return array( $kept, true );
             }
         );
+    }
+
+    /**
+     * Identifies the stored queue: the value changes only when clear()
+     * removes the queue, for example on a disconnect.
+     *
+     * @return int|null The option's row ID, 0 when there is no queue, or null
+     *                  when the database could not be read.
+     */
+    public function generation(): ?int {
+        global $wpdb;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Need a fresh value.
+        $id = $wpdb->get_var( $wpdb->prepare( "SELECT option_id FROM {$wpdb->options} WHERE option_name = %s", self::QUEUE_KEY ) );
+        if ( $wpdb->last_error ) {
+            return null;
+        }
+        return null === $id ? 0 : (int) $id;
+    }
+
+    /**
+     * Checks for live rows of any destination, pruning expired rows on the
+     * way like read().
+     *
+     * @return bool|null Null when the database could not be read, or expired
+     *                   rows could not be removed.
+     */
+    public function pending(): ?bool {
+        $pending = $this->mutate(
+            self::QUEUE_KEY,
+            static function ( array $entries ) {
+                return array( $entries, array() !== $entries );
+            }
+        );
+        if ( null !== $pending ) {
+            return $pending;
+        }
+        $snapshot = $this->snapshot( self::QUEUE_KEY );
+        if ( false === $snapshot ) {
+            return null;
+        }
+        if ( null === $snapshot ) {
+            return false;
+        }
+        $entries = $this->decode_entries( $snapshot->option_value ) ?? array();
+        if ( array() !== $this->live_entries( $entries, time(), self::QUEUE_KEY ) ) {
+            return true;
+        }
+        // Only expired rows, which couldn't be removed: not done yet.
+        return array() === $entries ? false : null;
+    }
+
+    /**
+     * Fingerprints the stored values of the given options, read from the
+     * database rather than this request's cache, so a change made by
+     * another request is seen at once.
+     *
+     * @param string[] $names Option names.
+     * @return string|null Null when the database could not be read.
+     */
+    public function fingerprint( array $names ): ?string {
+        global $wpdb;
+        $names = array_values( array_filter( $names, 'is_string' ) );
+        if ( ! $names ) {
+            return '';
+        }
+        $list = implode( ', ', array_fill( 0, count( $names ), '%s' ) );
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Fresh read; $list holds only placeholders.
+        $rows = $wpdb->get_results( $wpdb->prepare( "SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name IN ($list) ORDER BY option_name", $names ), ARRAY_A );
+        if ( $wpdb->last_error || ! is_array( $rows ) ) {
+            return null;
+        }
+        $data = '';
+        foreach ( $rows as $row ) {
+            $data .= strlen( $row['option_name'] ) . ':' . $row['option_name'] . strlen( $row['option_value'] ) . ':' . $row['option_value'];
+        }
+        return md5( $data );
     }
 
     /**
@@ -315,6 +459,121 @@ class CapiRetryStore {
             return null;
         }
         return $this->identifier( $row['id'], 255 );
+    }
+
+    /**
+     * Reads a row's or entry's priority; anything unknown counts as low.
+     *
+     * @param array $row Proposed row or stored entry.
+     * @return int
+     */
+    private static function priority( array $row ): int {
+        $priority = $row['priority'] ?? self::PRIORITY_LOW;
+        return is_int( $priority ) && $priority >= self::PRIORITY_LOW && $priority <= self::PRIORITY_HIGH
+            ? $priority
+            : self::PRIORITY_LOW;
+    }
+
+    /**
+     * Orders one destination's entries for sending: highest priority first,
+     * then insertion order.
+     *
+     * @param array  $entries  Live entries in insertion order.
+     * @param string $pixel_id Destination Pixel ID.
+     * @return array[] Rows with id, payload and revision keys.
+     */
+    private static function ranked( array $entries, string $pixel_id ): array {
+        $ranked = array();
+        foreach ( $entries as $index => $entry ) {
+            if ( $pixel_id === $entry['pixel_id'] ) {
+                $ranked[] = array( self::priority( $entry ), $index );
+            }
+        }
+        // The index breaks ties so the sort doesn't depend on usort() being
+        // stable (PHP 7.4).
+        usort(
+            $ranked,
+            static function ( $a, $b ) {
+                return $a[0] === $b[0] ? $a[1] <=> $b[1] : $b[0] <=> $a[0];
+            }
+        );
+        $rows = array();
+        foreach ( array_slice( $ranked, 0, self::READ_LIMIT ) as $rank ) {
+            $rows[] = array(
+                'id'       => $entries[ $rank[1] ]['id'],
+                'payload'  => $entries[ $rank[1] ]['payload'],
+                'revision' => is_string( $entries[ $rank[1] ]['revision'] ?? null ) ? $entries[ $rank[1] ]['revision'] : '',
+            );
+        }
+        return $rows;
+    }
+
+    /**
+     * Plans which entries to evict so a new entry fits.
+     *
+     * @param array  $entries  Live entries in insertion order.
+     * @param int    $bytes    Encoded size of the queue option.
+     * @param string $pixel_id Destination of the new entry.
+     * @param int    $priority Priority of the new entry.
+     * @param int    $size     Encoded size of the new entry.
+     * @return int[]|null Indexes to evict (possibly none), or null if it can't fit.
+     */
+    private function room_for( array $entries, int $bytes, string $pixel_id, int $priority, int $size ): ?array {
+        $count = count( $entries );
+        if ( $this->fits( $count, $bytes, $size ) ) {
+            return array();
+        }
+        if ( self::PRIORITY_LOW === $priority ) {
+            return null;
+        }
+        $candidates = array();
+        foreach ( $entries as $index => $entry ) {
+            $rank = self::priority( $entry );
+            if ( $pixel_id === $entry['pixel_id'] && $rank <= $priority ) {
+                $candidates[] = array( $rank, $index );
+            }
+        }
+        // Lowest priority first, then oldest.
+        usort(
+            $candidates,
+            static function ( $a, $b ) {
+                return $a[0] === $b[0] ? $a[1] <=> $b[1] : $a[0] <=> $b[0];
+            }
+        );
+        $evict = array();
+        foreach ( $candidates as $candidate ) {
+            $bytes -= self::entry_bytes( $entries[ $candidate[1] ] ) + ( $count > 1 ? 1 : 0 );
+            --$count;
+            $evict[] = $candidate[1];
+            if ( $this->fits( $count, $bytes, $size ) ) {
+                return $evict;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Checks the row and byte limits for one more entry.
+     *
+     * @param int $count Current number of entries.
+     * @param int $bytes Encoded size of the queue option.
+     * @param int $size  Encoded size of the new entry.
+     * @return bool
+     */
+    private function fits( int $count, int $bytes, int $size ): bool {
+        return $count < self::MAX_ROWS && $bytes + $size + ( $count > 0 ? 1 : 0 ) <= self::MAX_BYTES;
+    }
+
+    /**
+     * Encoded size of a stored entry, as it appears inside the queue option.
+     *
+     * @param array $entry Stored entry.
+     * @return int
+     */
+    private static function entry_bytes( array $entry ): int {
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- Must match the CAS representation byte for byte.
+        $json = json_encode( $entry, self::JSON_FLAGS, 63 );
+        return false === $json ? 0 : strlen( $json );
     }
 
     /**

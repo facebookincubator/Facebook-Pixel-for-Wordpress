@@ -109,6 +109,17 @@ class FacebookWordpressOptions {
     }
 
     /**
+     * Reloads only the stored connection settings, for long-running code
+     * such as WP-Cron callbacks that must not act on settings changed since
+     * the request began. Unlike initialize(), it makes no network requests.
+     *
+     * @return void
+     */
+    public static function reload_connection_settings() {
+        self::init_options();
+    }
+
+    /**
      * Retrieves the plugin options.
      *
      * @return array The plugin options.
