@@ -309,6 +309,16 @@ final class AamSettingsCacheTest extends FacebookWordpressTestBase {
         $this->assertSame( array(), $this->transients );
     }
 
+    /** Charge a failed fetch to this request, including when the SDK throws. */
+    public function testSettingsFailureUsesTheStorefrontBudget() {
+        \WP_Mock::userFunction( 'FacebookPixelPlugin\Core\hrtime' )->andReturn( 0, 2000000000 );
+        $cache = $this->cache( array( new \TypeError( 'bad response' ) ) );
+        $this->assertNull( $cache->get( '123' ) );
+        $this->assertSame( 0, \FacebookPixelPlugin\Core\MetaRequestBudget::remaining_ms() );
+        $this->assertNull( $cache->get( '456' ) );
+        $this->assertSame( array( '123' ), $this->fetched );
+    }
+
     /** The settings request is short and checks certificates. */
     public function testSettingsRequestIsShortAndVerified() {
         $client = new Client();
@@ -316,7 +326,8 @@ final class AamSettingsCacheTest extends FacebookWordpressTestBase {
         $opts = $client->getAdapter()->getOpts();
 
         $this->assertSame( 2, $opts[ CURLOPT_CONNECTTIMEOUT ] );
-        $this->assertSame( 3, $opts[ CURLOPT_TIMEOUT ] );
+        $this->assertSame( 2000, $opts[ CURLOPT_TIMEOUT_MS ] );
+        $this->assertArrayNotHasKey( CURLOPT_TIMEOUT, $opts->getArrayCopy() );
         $this->assertArrayNotHasKey( CURLOPT_SSL_VERIFYPEER, $opts->getArrayCopy() );
         $this->assertFileExists( $opts[ CURLOPT_CAINFO ] );
     }

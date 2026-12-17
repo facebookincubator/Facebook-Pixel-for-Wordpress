@@ -105,9 +105,10 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
                 return $this->send_failure( 'Connection invalid (circuit open)', 'auth_blocked' );
             }
             $partner_agent = $partner_agent ?? $this->get_partner_agent( $events );
-            if ( ! $this->background && FacebookCapiCircuitBreaker::is_transport_cooling_down() ) {
+            if ( ! $this->background && ( FacebookCapiCircuitBreaker::is_transport_cooling_down()
+                || ( $this->retry_queue && ! MetaRequestBudget::can_start() ) ) ) {
                 $eligible = $already_filtered ? $events : apply_filters( 'before_conversions_api_event_sent', $events );
-                return $this->defer( $eligible, $partner_agent, 'Conversions API temporarily unavailable (transport cooldown)' );
+                return $this->defer( $eligible, $partner_agent, 'Conversions API temporarily unavailable (storefront wait limit)' );
             }
 
             $response = $this->send_request( $events, $partner_agent, $this->test_event_code, $already_filtered );
@@ -121,10 +122,24 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
                     'sent_event_ids'  => array(),
                 );
             }
+            // A response without a count is not a delivery receipt. Only
+            // the worker can split a partially accepted batch to isolate
+            // an uncounted event. Keep the original IDs for deduplication.
+            $received = $response->getEventsReceived();
+            $sent     = count( $this->last_sent_events );
+            if ( ! is_int( $received ) || $received < 0 || $received > $sent ) {
+                if ( ! $this->background ) {
+                    FacebookCapiCircuitBreaker::start_transport_cooldown();
+                }
+                return $this->defer( $this->last_sent_events, $partner_agent, 'Missing Conversions API acknowledgement' );
+            }
+            if ( $received < $sent && ! $this->background && $this->retry_queue ) {
+                return $this->defer( $this->last_sent_events, $partner_agent, 'Incomplete Conversions API acknowledgement' );
+            }
             FacebookCapiCircuitBreaker::record_success();
             return array(
                 'success'         => true,
-                'events_received' => $response->getEventsReceived(),
+                'events_received' => $received,
                 // The ids that went out after the filter ran; callers that
                 // acknowledge delivery must use this list, not their input.
                 'sent_event_ids'  => $this->last_sent_event_ids(),
@@ -163,10 +178,23 @@ class CircuitBreakerAwareSyncCapiSender extends CapiSenderBase {
     protected function execute_request( EventRequest $request ) {
         if ( $this->background ) {
             $request->setTimeouts( self::BACKGROUND_CONNECT_TIMEOUT, self::BACKGROUND_TOTAL_TIMEOUT );
-        } else {
-            $request->setTimeouts( self::CONNECT_TIMEOUT, self::TOTAL_TIMEOUT );
+            return parent::execute_request( $request );
         }
-        return parent::execute_request( $request );
+        if ( ! $this->retry_queue ) {
+            // An admin test needs its own response, never a queued send.
+            $request->setTimeouts( self::CONNECT_TIMEOUT, self::TOTAL_TIMEOUT );
+            return parent::execute_request( $request );
+        }
+
+        // A slow but successful reply only shortens what is left for this
+        // page. Other visitors keep sending synchronously.
+        $request->setTimeouts( self::CONNECT_TIMEOUT, self::TOTAL_TIMEOUT, MetaRequestBudget::remaining_ms() );
+        $start = hrtime( true );
+        try {
+            return parent::execute_request( $request );
+        } finally {
+            MetaRequestBudget::record( $start );
+        }
     }
 
     /**

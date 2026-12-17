@@ -92,7 +92,7 @@ class AamSettingsCache {
             $state = array();
         }
         $last = self::settings( $state['settings'] ?? null, $pixel_id );
-        if ( (int) ( $state['retry_at'] ?? 0 ) > time() ) {
+        if ( (int) ( $state['retry_at'] ?? 0 ) > time() || ! MetaRequestBudget::can_start() ) {
             // A fetch failed recently, or another request is fetching.
             return $last;
         }
@@ -108,11 +108,14 @@ class AamSettingsCache {
         );
         update_option( self::STATE_KEY, $state, false );
 
+        $start = hrtime( true );
         try {
             $settings = call_user_func( $this->fetch, $pixel_id );
         } catch ( \Throwable $error ) {
             // A network error, or a response that isn't the expected JSON.
             $settings = null;
+        } finally {
+            MetaRequestBudget::record( $start );
         }
         $data     = $settings instanceof AdsPixelSettings ? array(
             'pixelId'                        => $pixel_id,
@@ -159,7 +162,7 @@ class AamSettingsCache {
      * @return AdsPixelSettings|null
      */
     public static function fetch( $pixel_id ) {
-        return AdsPixelSettings::buildFromPixelId( $pixel_id );
+        return AdsPixelSettings::buildFromPixelId( $pixel_id, MetaRequestBudget::remaining_ms() );
     }
 
     /**

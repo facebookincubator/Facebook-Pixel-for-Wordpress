@@ -23,6 +23,7 @@ use FacebookPixelPlugin\Core\CapiRetryQueue;
 use FacebookPixelPlugin\Core\CircuitBreakerAwareSyncCapiSender;
 use FacebookPixelPlugin\Core\FacebookCapiCircuitBreaker;
 use FacebookPixelPlugin\Core\Logger;
+use FacebookPixelPlugin\Core\MetaRequestBudget;
 use FacebookPixelPlugin\FacebookAds\Api;
 use FacebookPixelPlugin\FacebookAds\Exception\Exception as SdkException;
 use FacebookPixelPlugin\FacebookAds\Http\Adapter\AdapterInterface;
@@ -49,6 +50,9 @@ final class FakeNetworkSyncCapiSender extends CircuitBreakerAwareSyncCapiSender 
     /** @var \Throwable|null Synthetic failure before the API responds. */
     public $failure = null;
 
+    /** @var EventResponse|null Override the default full acknowledgement. */
+    public $response = null;
+
     /** @var int Number of attempted requests. */
     public $attempts = 0;
 
@@ -64,7 +68,7 @@ final class FakeNetworkSyncCapiSender extends CircuitBreakerAwareSyncCapiSender 
             throw $this->failure;
         }
         $this->executed_events = $request->getEvents();
-        return ( new EventResponse() )->setEventsReceived( count( $this->executed_events ) );
+        return $this->response ?? ( new EventResponse() )->setEventsReceived( count( $this->executed_events ) );
     }
 }
 
@@ -153,6 +157,7 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
     public function testTransportFailurePausesSendsUntilCooldownExpires( $reason ) {
         $failure = new SdkException( 'synthetic secret', 28 );
         $graph   = array(
+            'upstream HTTP 408'     => array( 408, '{"message":"Request Timeout"}' ),
             'upstream HTTP 5xx'     => array( 503, '{"error":{"message":"synthetic secret"}}' ),
             'graph throttle'        => array( 400, '{"error":{"message":"synthetic secret","code":4,"type":"OAuthException"}}' ),
             'graph rate limit'      => array( 400, '{"error":{"message":"synthetic secret","code":613}}' ),
@@ -227,11 +232,41 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
     public function transportFailures() {
         return array(
             'timeout'        => array( 'transport timeout' ),
+            '408'            => array( 'upstream HTTP 408' ),
             '5xx'            => array( 'upstream HTTP 5xx' ),
             'throttle'       => array( 'graph throttle' ),
             'rate limit'     => array( 'graph rate limit' ),
             'temporary 400'  => array( 'graph temporary error' ),
         );
+    }
+
+    public function testUnconfirmedEventsStayEligibleForRetry() {
+        self::mockFacebookWordpressOptions();
+        \WP_Mock::userFunction( 'get_transient', array( 'return' => false ) );
+        \WP_Mock::userFunction( 'set_transient', array( 'times' => 4, 'return' => true ) );
+        $api = \Mockery::mock( 'alias:FacebookPixelPlugin\FacebookAds\Api' );
+        $api->shouldReceive( 'init' )->andReturn( $api );
+        $events = array( ( new Event() )->setEventId( 'order' ) );
+        $queue = \Mockery::mock( CapiRetryQueue::class );
+        $queue->shouldReceive( 'enqueue' )->with( $events, \Mockery::any() )->times( 5 )->andReturn( array( 'order' ) );
+        $logger = \Mockery::mock( Logger::class );
+        $sender = new FakeNetworkSyncCapiSender( $logger, '', $queue );
+        $worker = new FakeNetworkSyncCapiSender( $logger, '', null, true );
+
+        foreach ( array( null, 'unknown', -1, 2, 0 ) as $count ) {
+            $sender->response = new EventResponse( array( 'events_received' => $count ) );
+            $worker->response = $sender->response;
+            $result = $sender->send( $events, true );
+            $this->assertSame( array( 'order' ), $result['deferred_event_ids'] );
+            $this->assertFalse( $result['success'] );
+            $retry = $worker->send( $events, true );
+            if ( 0 === $count ) {
+                // Preserve the worker's isolation of explicitly uncounted events.
+                $this->assertSame( 0, $retry['events_received'] );
+            } else {
+                $this->assertSame( 'retryable', $retry['status'] );
+            }
+        }
     }
 
     public function testUnexpectedThrowableIsCaughtWithoutLoggingItsMessage() {
@@ -249,6 +284,64 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
 
         $this->assertFalse( $result['success'] );
         $this->assertSame( 'Conversions API send failed', $result['error']['message'] );
+    }
+
+    /** A long settings fetch leaves no time for a second wait on the same page. */
+    public function testSpentBudgetDefersOnlyFilteredEventsAcrossSenders() {
+        self::mockFacebookWordpressOptions();
+        \WP_Mock::userFunction( 'get_transient', array( 'return' => false ) );
+        \WP_Mock::userFunction( 'set_transient', array( 'times' => 0 ) );
+        // A truncated timeout here would open a site-wide cooldown
+        // even for an endpoint that normally responds within a second.
+        \WP_Mock::userFunction( 'FacebookPixelPlugin\Core\hrtime' )->andReturn( 1372000000 );
+        MetaRequestBudget::record( 0 );
+        $this->assertSame( 628, MetaRequestBudget::remaining_ms() );
+        $one = ( new Event() )->setEventId( 'one' );
+        $two = ( new Event() )->setEventId( 'two' );
+        \WP_Mock::onFilter( 'before_conversions_api_event_sent' )
+            ->with( array( $one, $two ) )->reply( array( $two ) );
+        $queue = \Mockery::mock( CapiRetryQueue::class );
+        $queue->shouldReceive( 'enqueue' )->with( array( $two ), \Mockery::any() )->twice()->andReturn( array( 'two' ) );
+        foreach ( array( false, true ) as $filtered ) {
+            $sender = new FakeNetworkSyncCapiSender( \Mockery::mock( Logger::class ), '', $queue );
+            $result = $sender->send( $filtered ? array( $two ) : array( $one, $two ), $filtered );
+            $this->assertSame( array( 'two' ), $result['deferred_event_ids'] );
+            $this->assertSame( 0, $sender->attempts );
+        }
+    }
+
+    /**
+     * A slow successful call keeps its receipt and uses up only this page's
+     * time: other visitors' sends are not paused.
+     */
+    public function testSlowSuccessUsesRemainingTimeWithoutPausingOtherVisitors() {
+        \WP_Mock::userFunction( 'FacebookPixelPlugin\Core\hrtime' )->andReturn( 500000000, 500000000, 1750000000 );
+        MetaRequestBudget::record( 0 );
+        \WP_Mock::userFunction( 'set_transient', array( 'times' => 0 ) );
+        Api::init( null, null, 'synthetic-token', false );
+        $http = \Mockery::mock( HttpServiceInterface::class );
+        $http->expects( 'executeRequest' )->with(
+            \Mockery::any(),
+            'POST',
+            \Mockery::on( static function ( $opts ) {
+                return ! isset( $opts[ CURLOPT_TIMEOUT ] ) && 1500 === $opts[ CURLOPT_TIMEOUT_MS ];
+            } ),
+            \Mockery::any(),
+            \Mockery::any()
+        )->andReturn( ( new EventResponse() )->setEventsReceived( 1 ) );
+        $request = ( new EventRequest( '1234' ) )->setHttpClient( $http );
+        $sender = new CircuitBreakerAwareSyncCapiSender( \Mockery::mock( Logger::class ), '', \Mockery::mock( CapiRetryQueue::class ) );
+        $execute = new \ReflectionMethod( $sender, 'execute_request' );
+        $create = new \ReflectionMethod( EventRequest::class, 'createBoundedApi' );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $execute->setAccessible( true );
+            $create->setAccessible( true );
+        }
+        $this->assertSame( 1, $execute->invoke( $sender, $request )->getEventsReceived() );
+        $this->assertSame( 250, MetaRequestBudget::remaining_ms() );
+        $opts = $create->invoke( $request )->getHttpClient()->getAdapter()->getOpts();
+        $this->assertSame( 1500, $opts[ CURLOPT_TIMEOUT_MS ] );
+        $this->assertArrayNotHasKey( CURLOPT_TIMEOUT, $opts->getArrayCopy() );
     }
 
     public function testSyncBudgetIsAppliedWithoutChangingTheSdkDefaults() {
@@ -301,6 +394,20 @@ final class CircuitBreakerAwareSyncCapiSenderTest extends FacebookWordpressTestB
         $background_options = $background_api->getHttpClient()->getAdapter()->getOpts();
         $this->assertSame( 5, $background_options[ CURLOPT_CONNECTTIMEOUT ] );
         $this->assertSame( 15, $background_options[ CURLOPT_TIMEOUT ] );
+
+        // A proxy can throttle without the usual Graph error object.
+        $response = new Response();
+        $response->setStatusCode( 429 );
+        $response->setBody( '{"message":"too many requests"}' );
+        $adapter = \Mockery::mock( AdapterInterface::class );
+        $adapter->shouldReceive( 'sendRequest' )->once()->andReturn( $response );
+        $bounded_api->getHttpClient()->setAdapter( $adapter );
+        try {
+            $bounded_api->call( '/1234/events', 'POST' );
+            $this->fail( 'A 429 must not be accepted as delivery.' );
+        } catch ( RequestException $error ) {
+            $this->assertSame( 'upstream rate limit', FacebookCapiCircuitBreaker::classify_transport_failure( $error ) );
+        }
 
         // A misbehaving upstream may return a 5xx status without a Graph error payload.
         $response = new Response();

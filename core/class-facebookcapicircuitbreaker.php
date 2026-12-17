@@ -24,6 +24,7 @@
 namespace FacebookPixelPlugin\Core;
 
 use FacebookPixelPlugin\FacebookAds\Exception\Exception as SdkException;
+use FacebookPixelPlugin\FacebookAds\Http\Exception\EmptyResponseException;
 use FacebookPixelPlugin\FacebookAds\Http\Exception\RequestException;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
@@ -67,8 +68,12 @@ class FacebookCapiCircuitBreaker {
                 $reason = 'upstream server error';
             } elseif ( $status >= 500 && $status < 600 ) {
                 $reason = 'upstream HTTP 5xx';
+            } elseif ( 408 === $status ) {
+                $reason = 'upstream request timeout';
             } elseif ( 429 === $status ) {
                 $reason = 'upstream rate limit';
+            } elseif ( $error instanceof EmptyResponseException && $status >= 200 && $status < 300 ) {
+                $reason = 'missing acknowledgement';
             }
         } elseif ( $error instanceof SdkException ) {
             // DNS/connect errors, interrupted transfers and timeouts can recover.

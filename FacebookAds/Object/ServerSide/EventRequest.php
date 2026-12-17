@@ -284,15 +284,21 @@ class EventRequest implements ArrayAccess {
 
   /**
    * Overrides the connect and total timeout, in seconds, for this CAPI request.
+   * A smaller remaining storefront budget takes precedence, in milliseconds.
    * The shared SDK client and its defaults are not modified.
    *
    * @return $this
    */
-  public function setTimeouts(int $connect_timeout, int $total_timeout) {
+  public function setTimeouts(int $connect_timeout, int $total_timeout, ?int $remaining_ms = null) {
     $this->timeouts = array(
       CURLOPT_CONNECTTIMEOUT => $connect_timeout,
       CURLOPT_TIMEOUT => $total_timeout,
     );
+    if ($remaining_ms !== null && $remaining_ms < $total_timeout * 1000) {
+      // cURL applies the last timeout option. Keep only the finer limit.
+      unset($this->timeouts[CURLOPT_TIMEOUT]);
+      $this->timeouts[CURLOPT_TIMEOUT_MS] = max(1, $remaining_ms);
+    }
     return $this;
   }
 
@@ -315,7 +321,7 @@ class EventRequest implements ArrayAccess {
         $response = parent::sendRequest($request);
         $status = $response->getStatusCode();
         // The default Client only throws for an error payload or invalid JSON.
-        if ($status >= 500 && $status < 600) {
+        if ($status < 200 || $status >= 300) {
           $response->setBody('{"error":{"message":"Conversions API temporarily unavailable"}}');
           throw new ServerException($response);
         }
@@ -323,6 +329,9 @@ class EventRequest implements ArrayAccess {
       }
     };
     $opts = $client->getAdapter()->getOpts();
+    if (isset($this->timeouts[CURLOPT_TIMEOUT_MS])) {
+      unset($opts[CURLOPT_TIMEOUT]);
+    }
     foreach ($this->timeouts as $option => $value) {
       $opts[$option] = $value;
     }
@@ -350,6 +359,9 @@ class EventRequest implements ArrayAccess {
       CURLOPT_CAINFO => Util::getCaBundlePath(),
     );
     if ($this->timeouts !== null) {
+      if (isset($this->timeouts[CURLOPT_TIMEOUT_MS])) {
+        unset($curl_options[CURLOPT_TIMEOUT]);
+      }
       $curl_options = $this->timeouts + $curl_options;
     }
 

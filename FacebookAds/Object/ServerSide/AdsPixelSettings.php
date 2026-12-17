@@ -56,10 +56,11 @@ class AdsPixelSettings implements ArrayAccess {
   /**
    * Factory method to build the settings given a pixel id
    * @param string $pixelId
-   * @return AdsPixelId
+   * @param int $timeout_ms Time left for the settings request.
+   * @return AdsPixelSettings|null
    */
-  public static function buildFromPixelId($pixelId){
-    $response = self::callPixelSettingsEndpoint($pixelId);
+  public static function buildFromPixelId($pixelId, $timeout_ms = 2000){
+    $response = self::callPixelSettingsEndpoint($pixelId, $timeout_ms);
     if ($response !== null && $response->getStatusCode() >= 200 && $response->getStatusCode() < 300) {
       $jsonString = $response->getBody();
       $pixelSettingsAsDict = json_decode($jsonString, true);
@@ -75,12 +76,13 @@ class AdsPixelSettings implements ArrayAccess {
 
   /**
    * @param string $pixelId
-   * @return SimpleRequest
+   * @param int $timeout_ms Time left for the settings request.
+   * @return \FacebookPixelPlugin\FacebookAds\Http\ResponseInterface|null
   */
-  private static function callPixelSettingsEndpoint($pixelId){
+  private static function callPixelSettingsEndpoint($pixelId, $timeout_ms){
     $path = sprintf("%s/%s/", self::SIGNALS_JSON_CONFIG_PATH, $pixelId);
     $client = new Client();
-    $request = new SimpleRequest($client);
+    $request = new SimpleRequest($client, $timeout_ms);
     $request->setPath($path);
     try{
       return $client->sendRequest($request);

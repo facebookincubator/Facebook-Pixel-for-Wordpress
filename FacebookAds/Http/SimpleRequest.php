@@ -33,15 +33,16 @@ class SimpleRequest extends Request{
 
   /**
    * @param Client $client
+   * @param int $timeout_ms Remaining storefront budget in milliseconds.
    */
-  public function __construct(Client $client) {
+  public function __construct(Client $client, $timeout_ms = 2000) {
     parent::__construct($client);
     // Settings requests can run while a visitor waits: keep them short.
     // Certificates are checked against the bundled CA file, as for the
     // Graph API.
     $client -> getAdapter()->setOpts( new \ArrayObject(array(
         CURLOPT_CONNECTTIMEOUT => 2,
-        CURLOPT_TIMEOUT => 3,
+        CURLOPT_TIMEOUT_MS => max(1, min(2000, $timeout_ms)),
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_HEADER => true,
         CURLOPT_CAINFO => $client->getCaBundlePath())));

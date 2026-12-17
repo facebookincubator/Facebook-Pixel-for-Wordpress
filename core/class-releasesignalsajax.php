@@ -264,9 +264,8 @@ class ReleaseSignalsAjax {
             return array();
         }
 
-        if ( isset( $result['events_received'] ) && is_numeric( $result['events_received'] )
-            && (int) $result['events_received'] < count( $sent ) ) {
-            // The API accepted fewer events than went out; which ones is unknown.
+        if ( ( $result['events_received'] ?? null ) !== count( $sent ) ) {
+            // Only a full receipt confirms which events Meta accepted.
             return array();
         }
 

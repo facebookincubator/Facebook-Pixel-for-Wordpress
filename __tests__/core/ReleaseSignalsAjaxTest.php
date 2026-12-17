@@ -241,6 +241,15 @@ final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
       array(),
       ReleaseSignalsAjax::acknowledged_event_ids( $events, array( 'success' => true, 'events_received' => 2 ) )
     );
+    foreach ( array( null, 'unknown', 3 ) as $count ) {
+      $this->assertSame(
+        array(),
+        ReleaseSignalsAjax::acknowledged_event_ids(
+          $events,
+          array( 'success' => true, 'events_received' => $count, 'sent_event_ids' => array( 'id-one', 'id-two' ) )
+        )
+      );
+    }
     // The API accepted fewer events than went out; which ones is unknown.
     $this->assertSame(
       array(),
