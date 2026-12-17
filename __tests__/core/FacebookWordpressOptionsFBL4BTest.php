@@ -22,6 +22,7 @@
 
 namespace FacebookPixelPlugin\Tests\Core;
 
+use FacebookPixelPlugin\Core\AamSettingsCache;
 use FacebookPixelPlugin\Core\FacebookPluginConfig;
 use FacebookPixelPlugin\Core\FacebookWordpressOptions;
 use FacebookPixelPlugin\Tests\FacebookWordpressTestBase;
@@ -471,10 +472,26 @@ final class FacebookWordpressOptionsFBL4BTest extends FacebookWordpressTestBase 
       'set_transient',
       array( 'return' => true )
     );
+    \WP_Mock::userFunction(
+      'update_option',
+      array( 'return' => true )
+    );
 
-    if ( ! defined( 'MINUTE_IN_SECONDS' ) ) {
-      define( 'MINUTE_IN_SECONDS', 60 );
+    // Meta's endpoint is not reachable from tests: the fetch fails.
+    $fetched = array();
+    $cache   = new \ReflectionProperty( FacebookWordpressOptions::class, 'aam_settings_cache' );
+    if ( PHP_VERSION_ID < 80100 ) {
+      $cache->setAccessible( true );
     }
+    $cache->setValue(
+      null,
+      new AamSettingsCache(
+        function ( $pixel_id ) use ( &$fetched ) {
+          $fetched[] = $pixel_id;
+          return null;
+        }
+      )
+    );
 
     $reflection = new \ReflectionMethod(
       FacebookWordpressOptions::class,
@@ -489,6 +506,7 @@ final class FacebookWordpressOptionsFBL4BTest extends FacebookWordpressTestBase 
 
     // With no API available and mismatched cache, settings should be null.
     $this->assertNull( $aam_settings );
+    $this->assertSame( array( '55555' ), $fetched, 'The FBL4B pixel is fetched.' );
   }
 
   // =========================================

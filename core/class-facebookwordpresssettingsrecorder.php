@@ -466,7 +466,7 @@ class FacebookWordpressSettingsRecorder {
             FacebookPluginConfig::DELETE_FBE_SETTINGS_ACTION_NAME
         );
         \delete_option( FacebookPluginConfig::SETTINGS_KEY );
-        \delete_transient( FacebookPluginConfig::AAM_SETTINGS_KEY );
+        AamSettingsCache::forget();
 
         return $this->handle_success_request( 'Done' );
     }
@@ -604,7 +604,7 @@ class FacebookWordpressSettingsRecorder {
         check_admin_referer( 'delete_fbl4b_settings' );
 
         \delete_option( FacebookPluginConfig::FBL4B_SETTINGS_KEY );
-        \delete_transient( FacebookPluginConfig::AAM_SETTINGS_KEY );
+        AamSettingsCache::forget();
         \delete_user_meta(
             get_current_user_id(),
             FacebookPluginConfig::ADMIN_IGNORE_FBL4B_UPGRADE_NOTICE
@@ -640,7 +640,7 @@ class FacebookWordpressSettingsRecorder {
             FacebookPluginConfig::FBL4B_SETTINGS_KEY,
             $existing
         );
-        \delete_transient( FacebookPluginConfig::AAM_SETTINGS_KEY );
+        AamSettingsCache::forget();
 
         return $this->handle_success_request( 'Pixel cleared' );
     }

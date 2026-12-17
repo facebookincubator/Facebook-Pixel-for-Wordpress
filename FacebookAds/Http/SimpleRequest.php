@@ -36,13 +36,15 @@ class SimpleRequest extends Request{
    */
   public function __construct(Client $client) {
     parent::__construct($client);
-    //Setting the curl options inside the client to avoid SSL certificates usage
+    // Settings requests can run while a visitor waits: keep them short.
+    // Certificates are checked against the bundled CA file, as for the
+    // Graph API.
     $client -> getAdapter()->setOpts( new \ArrayObject(array(
-        CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_TIMEOUT => 60,
+        CURLOPT_CONNECTTIMEOUT => 2,
+        CURLOPT_TIMEOUT => 3,
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_HEADER => true,
-        CURLOPT_SSL_VERIFYPEER => 0)));
+        CURLOPT_CAINFO => $client->getCaBundlePath())));
   }
 
   /**

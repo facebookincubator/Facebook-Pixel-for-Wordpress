@@ -60,10 +60,11 @@ class AdsPixelSettings implements ArrayAccess {
    */
   public static function buildFromPixelId($pixelId){
     $response = self::callPixelSettingsEndpoint($pixelId);
-    if( $response !== null ){
+    if ($response !== null && $response->getStatusCode() >= 200 && $response->getStatusCode() < 300) {
       $jsonString = $response->getBody();
       $pixelSettingsAsDict = json_decode($jsonString, true);
-      if (array_key_exists('errorMessage', $pixelSettingsAsDict)){
+      if (!is_array($pixelSettingsAsDict) || array_key_exists('errorMessage', $pixelSettingsAsDict)
+          || !is_array($pixelSettingsAsDict['matchingConfig'] ?? null)) {
         return null;
       }
       $pixelSettingsAsDict['matchingConfig']['pixel_id'] = $pixelId;

@@ -22,6 +22,7 @@ namespace FacebookPixelPlugin;
 
 require_once plugin_dir_path( __FILE__ ) . 'vendor/autoload.php';
 
+use FacebookPixelPlugin\Core\AamSettingsCache;
 use FacebookPixelPlugin\Core\CapiRetryQueue;
 use FacebookPixelPlugin\Core\FacebookPluginConfig;
 
@@ -30,6 +31,7 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 }
 
 CapiRetryQueue::deactivate();
+AamSettingsCache::forget();
 
 delete_option( FacebookPluginConfig::SETTINGS_KEY );
 delete_option( FacebookPluginConfig::OLD_SETTINGS_KEY );
