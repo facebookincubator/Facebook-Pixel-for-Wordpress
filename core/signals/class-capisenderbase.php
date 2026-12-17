@@ -115,13 +115,16 @@ abstract class CapiSenderBase {
      * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event[] $events          The events.
      * @param string                                                     $agent           Partner agent for the events.
      * @param string|null                                                $test_event_code Optional test event code.
+     * @param bool                                                       $already_filtered Whether the legacy caller already applied the send filter.
      * @throws ConfigNotFoundException If the pixel id / access token is not configured.
      * @return \FacebookPixelPlugin\FacebookAds\Object\ServerSide\EventResponse|null
      *         The API response, or null when the before_conversions_api_event_sent
      *         filter removed every event (nothing sent).
      */
-    protected function send_request( $events, $agent, $test_event_code = null ) {
-        $events                 = apply_filters( 'before_conversions_api_event_sent', $events );
+    protected function send_request( $events, $agent, $test_event_code = null, $already_filtered = false ) {
+        if ( ! $already_filtered ) {
+            $events = apply_filters( 'before_conversions_api_event_sent', $events );
+        }
         $this->last_sent_events = is_array( $events ) ? array_values( $events ) : array();
         if ( empty( $events ) ) {
             return null;

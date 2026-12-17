@@ -386,6 +386,47 @@ final class FacebookWordpressContactForm7Test extends FacebookWordpressTestBase 
     }
 
     /**
+     * Default detection keeps the earliest non-empty value for each Lead key;
+     * a saved mapping can still select later fields.
+     *
+     * @return void
+     */
+    public function testDefaultDetectionKeepsFirstMatchPerLeadKey() {
+        $this->mock_wp_functions();
+        $form = new MockContactForm7();
+        $form->add_tag( 'email', 'unused-email', '' );
+        $form->add_tag( 'email', 'contact-email', 'first@example.test' );
+        $form->add_tag( 'email', 'other-email', 'second@example.test' );
+        $form->add_tag( 'text', 'contact-name', 'Alex' );
+        $form->add_tag( 'text', 'other-name', 'Taylor Martin' );
+        $form->add_tag( 'text', 'third-name', 'Jordan Smith' );
+        $form->add_tag( 'tel', 'contact-phone', '1111111' );
+        $form->add_tag( 'tel', 'other-phone', '2222222' );
+
+        $this->assertSame(
+            array(
+                'email'      => 'first@example.test',
+                'first_name' => 'Alex',
+                'last_name'  => 'Martin',
+                'phone'      => '1111111',
+            ),
+            $this->make_integration()->extract_lead_data( $form )
+        );
+
+        $mapped = new FacebookWordpressContactForm7(
+            $this->make_signals(),
+            $this->make_field_mapper(
+                array(
+                    FacebookWordpressContactForm7::INTEGRATION_NAME => array(
+                        '1' => array( 'mappings' => array( 'other-email' => 'email' ) ),
+                    ),
+                )
+            )
+        );
+        $this->assertSame( array( 'email' => 'second@example.test' ), $mapped->extract_lead_data( $form ) );
+    }
+
+    /**
      * Creates a mock Contact Form 7 form with email/text(name)/tel tags. Each
      * add_tag() also populates $_POST[name], mirroring a real submission that
      * the extractor reads via WordPressUtils::get_from_post().

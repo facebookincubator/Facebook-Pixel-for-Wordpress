@@ -23,8 +23,8 @@ namespace FacebookPixelPlugin\Integration;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
+use FacebookPixelPlugin\Core\FacebookSignalState;
 use FacebookPixelPlugin\Core\FacebookTrackingFacade;
-use FacebookPixelPlugin\Core\Capi;
 use FacebookPixelPlugin\Utils\ThirdPartyIntegrationsUtil;
 
 /**
@@ -129,11 +129,20 @@ abstract class TrackableIntegrationBase {
      * @param string                                                   $server  SERVER_SYNC, SERVER_ASYNC, SERVER_NONE.
      * @param array                                                    $args    Extra arguments forwarded to deliver_ajax_browser_event() for BROWSER_AJAX.
      * @throws \Exception When the browser delivery mode is not supported.
-     * @return void
+     * @return array|null The CAPI result if sent synchronously, otherwise null.
      */
     protected function deliver( $event, $browser = self::BROWSER_INLINE, $server = self::SERVER_SYNC, $args = array() ) {
+        $staged_for_release = false;
         switch ( $browser ) {
             case self::BROWSER_AJAX:
+                // AJAX generates the held payload immediately, unlike the footer
+                // flush. Stage the event first without invoking a transport.
+                if ( ( self::SERVER_SYNC === $server || self::SERVER_ASYNC === $server ) &&
+                    FacebookSignalState::should_suppress_frontend_send() &&
+                    $this->signals->is_enabled() ) {
+                    FacebookSignalState::queue_event( $event );
+                    $staged_for_release = true;
+                }
                 $this->deliver_ajax_browser_event( $args );
                 break;
             case self::BROWSER_INLINE:
@@ -145,7 +154,7 @@ abstract class TrackableIntegrationBase {
                 throw new \Exception( esc_html( $browser ) . ' is not implemented' );
         }
 
-        $this->signals->track_server_event( $event, $server );
+        return $staged_for_release ? null : $this->signals->track_server_event( $event, $server );
     }
 
     /**

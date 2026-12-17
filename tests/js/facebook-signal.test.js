@@ -438,18 +438,28 @@ describe('queueEvent while signals are held', () => {
     assert.notEqual(signal._queue[0].event_id, 'baked-id');
   });
 
-  test('keeps the id and time of a live request and remembers the id for the session', () => {
-    const signal = loadPage({ generatedAt: NOW - 3600, cookie: HELD });
-    signal.queueEvent({
-      event_name: 'Lead',
+  test('retains a private order id across reloads before consent and remembers it only after release', async () => {
+    const event = {
+      event_name: 'Purchase',
       custom_data: {},
-      event_id: 'live-id',
+      event_id: 'order-id',
       event_time: NOW - 3600,
       cacheable: false,
-    });
-    assert.equal(signal._queue[0].event_id, 'live-id');
-    assert.equal(signal._queue[0].event_time, NOW - 3600);
-    assert.deepEqual(storedIds(), { 'live-id': 1 });
+    };
+    const firstPage = loadPage({ generatedAt: NOW - 3600, cookie: HELD });
+    firstPage.queueEvent(event);
+    assert.equal(firstPage._queue[0].event_id, 'order-id');
+    assert.equal(firstPage._queue[0].event_time, NOW - 3600);
+    assert.equal(storedIds(), null);
+
+    const reload = loadPage({ generatedAt: NOW, cookie: HELD });
+    reload.queueEvent(event);
+    reload.queueEvent(event);
+    assert.equal(reload._queue.length, 1);
+    await reload.release();
+
+    assert.deepEqual(trackCalls(), [['track', 'Purchase', {}, { eventID: 'order-id' }]]);
+    assert.deepEqual(storedIds(), { 'order-id': 1 });
   });
 
   test('queues the same rendered id only once per page', () => {
@@ -567,7 +577,7 @@ describe('trackEvent', () => {
     assert.equal(signal._queue[0].cacheable, true);
     assert.equal(signal._queue[1].event_id, 'live-id');
     assert.equal(signal._queue[1].cacheable, false);
-    assert.deepEqual(storedIds(), { 'live-id': 1 });
+    assert.equal(storedIds(), null);
   });
 
   test('fires a live id once per session', () => {

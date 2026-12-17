@@ -18,6 +18,7 @@
 namespace FacebookPixelPlugin\Tests\Core;
 
 use FacebookPixelPlugin\Core\ReleaseSignalsAjax;
+use FacebookPixelPlugin\Core\Signals;
 use FacebookPixelPlugin\Core\Capi;
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event;
 use FacebookPixelPlugin\Tests\FacebookWordpressTestBase;
@@ -29,6 +30,19 @@ use FacebookPixelPlugin\Tests\FacebookWordpressTestBase;
  * @preserveGlobalState disabled
  */
 final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
+  /**
+   * A consent cookie alone cannot authorize release; nonce rejection must
+   * happen before parsing the payload or invoking the CAPI transport.
+   */
+  public function testInvalidNonceCannotReleaseEvents() {
+    $_COOKIE[ Signals::COOKIE_NAME ] = Signals::STATE_ACTIVE;
+    \WP_Mock::userFunction( 'wp_verify_nonce', array( 'args' => array( '', Signals::NONCE_ACTION ), 'return' => false, 'times' => 1 ) );
+    \WP_Mock::userFunction( 'wp_send_json_error', array( 'args' => array( array( 'code' => 'invalid_nonce' ), 403 ), 'times' => 1 ) );
+    $capi = \Mockery::mock( Capi::class );
+    $capi->shouldNotReceive( 'send' );
+    ( new ReleaseSignalsAjax( $capi ) )->handle();
+  }
+
   /**
    * Test queued event validation rules.
    *
@@ -144,6 +158,10 @@ final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
         'event_id'         => 'evt-1',
         'event_time'       => 1234,
         'event_source_url' => 'https://www.pikachu.com/product/1',
+        'user_data'        => array(
+          'em'          => array( hash( 'sha256', 'lead@example.test' ) ),
+          'external_id' => array( 'synthetic-external-id' ),
+        ),
         'custom_data'      => array(
           'currency' => 'USD',
           'value'    => 10,
@@ -154,6 +172,9 @@ final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
     $this->assertEquals( 'Purchase', $event->getEventName() );
     $this->assertEquals( 'evt-1', $event->getEventId() );
     $this->assertEquals( 1234, $event->getEventTime() );
+    $user_data = $event->getUserData()->normalize();
+    $this->assertSame( array( hash( 'sha256', 'lead@example.test' ) ), $user_data['em'] );
+    $this->assertSame( array( 'synthetic-external-id' ), $user_data['external_id'] );
     $this->assertEquals(
       'https://www.pikachu.com/product/1',
       $event->getEventSourceUrl()
@@ -176,6 +197,8 @@ final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
     $this->assertTrue( ReleaseSignalsAjax::is_releasable_state( 'active' ) );
     $this->assertFalse( ReleaseSignalsAjax::is_releasable_state( 'held' ) );
     $this->assertFalse( ReleaseSignalsAjax::is_releasable_state( '' ) );
+    $this->assertFalse( ReleaseSignalsAjax::is_releasable_state( null ) );
+    $this->assertFalse( ReleaseSignalsAjax::is_releasable_state( 'other' ) );
   }
 
   /**
@@ -218,6 +241,15 @@ final class ReleaseSignalsAjaxTest extends FacebookWordpressTestBase {
       array(),
       ReleaseSignalsAjax::acknowledged_event_ids( $events, array( 'success' => true, 'events_received' => 2 ) )
     );
+    foreach ( array( null, 'unknown', 3 ) as $count ) {
+      $this->assertSame(
+        array(),
+        ReleaseSignalsAjax::acknowledged_event_ids(
+          $events,
+          array( 'success' => true, 'events_received' => $count, 'sent_event_ids' => array( 'id-one', 'id-two' ) )
+        )
+      );
+    }
     // The API accepted fewer events than went out; which ones is unknown.
     $this->assertSame(
       array(),

@@ -36,10 +36,11 @@ interface FormFieldMappingStore {
     public function read();
 
     /**
-     * Persists the full mapping store.
+     * Applies a change to the latest mapping store. The callback must be safe
+     * to run again if another request changes the store before it is saved.
      *
-     * @param array $store The full mapping store to persist.
+     * @param callable $change Receives the current store and returns the updated store.
      * @return bool True on success.
      */
-    public function write( $store );
+    public function mutate( callable $change );
 }

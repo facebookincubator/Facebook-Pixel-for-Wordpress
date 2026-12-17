@@ -117,11 +117,9 @@ class WordPressUtils {
      *
      * Only markup rendered into such a response can end up shared, so only it
      * carries the page generation time and has its event ids checked for
-     * staleness in the browser. AJAX and REST responses, pages marked with
-     * DONOTCACHEPAGE and pages rendered for a logged-in visitor are never
-     * cached, so the event ids rendered into them always belong to the visitor
-     * who receives them. That also keeps a clock that is off from stripping the
-     * id of a Purchase or a Lead delivered through an AJAX response.
+     * staleness in the browser. POST, AJAX and REST responses, pages marked
+     * with DONOTCACHEPAGE and pages rendered for a logged-in visitor are not
+     * shared, so their event ids and matching data belong to this visitor.
      *
      * @return bool True when a page cache may store the response.
      */
@@ -130,11 +128,40 @@ class WordPressUtils {
             return false;
         }
 
+        $method = isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : 'GET';
+        if ( 'GET' !== $method && 'HEAD' !== $method ) {
+            return false;
+        }
+
         if ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) {
             return false;
         }
 
         return ! is_user_logged_in();
+    }
+
+    /**
+     * Whether this read-only request is explicitly marked as a cache warmup
+     * or speculative fetch. A missing consent/session cookie is not a marker.
+     *
+     * @return bool
+     */
+    public static function is_cache_preload_request() {
+        $method = isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : '';
+        if ( 'GET' !== $method && 'HEAD' !== $method ) {
+            return false;
+        }
+
+        $purpose = isset( $_SERVER['HTTP_SEC_PURPOSE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_SEC_PURPOSE'] ) ) : '';
+        $legacy  = isset( $_SERVER['HTTP_PURPOSE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_PURPOSE'] ) ) : '';
+        $agent   = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
+
+        // WordPress HTTP API loopbacks and known cache crawlers aren't
+        // storefront visits. Missing cookies alone don't identify a warmup.
+        return 'HEAD' === $method
+            || ( '' === $agent && empty( $_COOKIE ) && empty( $_SERVER['HTTP_SEC_FETCH_MODE'] ) )
+            || (bool) preg_match( '/\b(?:prefetch|prerender)\b/i', $purpose . ' ' . $legacy )
+            || (bool) preg_match( '~(?:^WordPress/|\b(?:WP Super Cache|WP Rocket/Preload|LiteSpeed[ _]Cache[ _]Crawler)\b)~i', $agent );
     }
 
     /**

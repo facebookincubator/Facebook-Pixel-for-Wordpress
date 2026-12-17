@@ -323,6 +323,53 @@ final class FacebookWordpressNinjaFormsTest extends FacebookWordpressTestBase {
     }
 
     /**
+     * Dedicated and full-name fields compete per Lead key in submission order;
+     * a saved mapping can still select a later field.
+     *
+     * @return void
+     */
+    public function testDefaultDetectionKeepsFirstMatchPerLeadKey() {
+        $form_data = array(
+            'id'     => 1,
+            'fields' => array(
+                array( 'key' => 'email_1', 'value' => ' ' ),
+                array( 'key' => 'email_2', 'value' => 'first@example.test' ),
+                array( 'key' => 'email_3', 'value' => 'second@example.test', 'id' => 3 ),
+                array( 'key' => 'firstname_4', 'value' => 'Alex' ),
+                array( 'key' => 'name_5', 'value' => 'Taylor Martin' ),
+                array( 'key' => 'lastname_6', 'value' => 'Smith' ),
+                array( 'key' => 'phone_7', 'value' => '1111111' ),
+                array( 'key' => 'phone_8', 'value' => '2222222' ),
+            ),
+        );
+
+        $this->assertSame(
+            array(
+                'email'      => 'first@example.test',
+                'first_name' => 'Alex',
+                'last_name'  => 'Martin',
+                'phone'      => '1111111',
+            ),
+            $this->make_integration()->extract_lead_data( array(), array(), $form_data )
+        );
+
+        $mapped = new FacebookWordpressNinjaForms(
+            $this->make_signals(),
+            $this->make_field_mapper(
+                array(
+                    FacebookWordpressNinjaForms::INTEGRATION_NAME => array(
+                        '1' => array( 'mappings' => array( '3' => 'email' ) ),
+                    ),
+                )
+            )
+        );
+        $this->assertSame(
+            array( 'email' => 'second@example.test' ),
+            $mapped->extract_lead_data( array(), array(), $form_data )
+        );
+    }
+
+    /**
      * Creates a mock Ninja Forms form-data payload (fields keyed by 'key' with a
      * submitted 'value'). A top-level 'id' is included, which real Ninja Forms
      * data carries and the extractor reads for form lookup.

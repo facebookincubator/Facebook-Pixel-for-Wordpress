@@ -82,15 +82,6 @@ document,'script','https://connect.facebook.net/en_US/fbevents.js');
 ";
 
     /**
-     * The Facebook Pixel fbq code without script.
-     *
-     * @var string
-     */
-    private static $pixel_fbq_code_without_script = "
-    fbq('%s', '%s'%s%s);
-  ";
-
-    /**
      * The Facebook Pixel noscript code.
      *
      * @var string
@@ -146,11 +137,11 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
      * FB_INTEGRATION_TRACKING_KEY parameter
      *   with its tracking name into the JS Parameter block
      *
-     * @param string $event The name of the pixel event.
-     * @param array  $param The parameters for the pixel event.
-     * @param string $tracking_name The tracking name for the pixel event.
-     * @param bool   $with_script_tag Whether to include the script tag in
-     * the pixel track code.
+     * @param string       $event The name of the pixel event.
+     * @param array|string $param The parameters for the pixel event.
+     * @param string       $tracking_name The tracking name for the pixel event.
+     * @param bool         $with_script_tag Whether to include the script tag in
+     *       the pixel track code.
      * @return string The pixel track code.
      */
     public static function get_pixel_track_code(
@@ -163,43 +154,21 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
             return;
         }
 
-        if ( self::are_signals_held() ) {
-            return self::get_pixel_queue_code(
-                $event,
-                $param,
-                $tracking_name,
-                $with_script_tag
-            );
-        }
-
-        $code      = $with_script_tag ? "<script type='text/javascript'>" .
-        self::$pixel_fbq_code_without_script .
-        '</script>' : self::$pixel_fbq_code_without_script;
-        $param_str = $param;
-        if ( is_array( $param ) ) {
-            if ( ! empty( $tracking_name ) ) {
-                $param[ self::FB_INTEGRATION_TRACKING_KEY ] = $tracking_name;
-            }
-            $param_str = wp_json_encode( $param, JSON_PRETTY_PRINT );
-        }
-        $class      = new ReflectionClass( __CLASS__ );
-        $const_name = strtoupper( (string) $event );
-        return sprintf(
-            $code,
-            $class->hasConstant( $const_name ) ? 'track' : 'trackCustom',
+        return self::get_pixel_queue_code(
             $event,
-            ', ' . $param_str,
-            ''
+            $param,
+            $tracking_name,
+            $with_script_tag
         );
     }
 
     /**
-     * Gets queueing code for a held event.
+     * Gets queueing code that follows the current browser consent state.
      *
-     * @param string $event           Event name.
-     * @param array  $param           Event parameters.
-     * @param string $tracking_name   Integration tracking name.
-     * @param bool   $with_script_tag Whether to include a script wrapper.
+     * @param string       $event           Event name.
+     * @param array|string $param     Event parameters.
+     * @param string       $tracking_name   Integration tracking name.
+     * @param bool         $with_script_tag Whether to include a script wrapper.
      *
      * @return string
      */
@@ -209,8 +178,8 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
         $tracking_name,
         $with_script_tag
     ) {
-        $is_custom = ( new ReflectionClass( __CLASS__ ) )
-            ->getConstant( strtoupper( $event ) ) === false;
+        $is_custom = ! ( new ReflectionClass( __CLASS__ ) )
+            ->hasConstant( strtoupper( $event ) );
 
         if ( is_array( $param ) ) {
             $payload = self::build_queue_payload(
@@ -250,7 +219,7 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
     }
 
     /**
-     * Build queue payload for a held event.
+     * Build an event payload for the browser consent queue.
      *
      * @param string       $event         Event name.
      * @param array|string $param         Event params.
@@ -279,8 +248,8 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
         }
 
         if ( null === $is_custom ) {
-            $is_custom = ( new ReflectionClass( __CLASS__ ) )
-                ->getConstant( strtoupper( $event ) ) === false;
+            $is_custom = ! ( new ReflectionClass( __CLASS__ ) )
+                ->hasConstant( strtoupper( $event ) );
         }
 
         $payload = array(
@@ -296,6 +265,13 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
         );
 
         if ( ! empty( $event_id ) ) {
+            // Match a server event sent by the original page render only when
+            // the runtime also determines that this is a fresh page.
+            $payload['fresh_event_id'] = ! self::are_signals_held();
+        }
+        // Hashes and other match keys are visitor-specific too. Never embed
+        // them in markup that can be shared by a full-page cache.
+        if ( ! $payload['cacheable'] && ! empty( $event_id ) ) {
             $queued_user_data = FacebookSignalState::get_queued_user_data( $event_id );
             if ( null !== $queued_user_data ) {
                 $payload['user_data'] = $queued_user_data;
@@ -351,10 +327,10 @@ src="https://www.facebook.com/tr?id=%s&ev=%s%s&noscript=1" />
     /**
      * Gets FB pixel PageView code
      *
-     * @param array  $param The parameters for the pixel event.
-     * @param string $tracking_name The tracking name for the pixel event.
-     * @param bool   $with_script_tag Whether to include the script
-     * tag in the pixel track code.
+     * @param array|string $param The parameters for the pixel event.
+     * @param string       $tracking_name The tracking name for the pixel event.
+     * @param bool         $with_script_tag Whether to include the script
+     *       tag in the pixel track code.
      */
     public static function get_pixel_page_view_code(
         $param = array(),

@@ -79,7 +79,8 @@ final class SignalsTest extends FacebookWordpressTestBase {
     \WP_Mock::userFunction(
       'check_ajax_referer',
       array(
-        'args' => array( Signals::NONCE_ACTION, 'security' ),
+        'args'   => array( Signals::NONCE_ACTION, 'security', false ),
+        'return' => 1,
       )
     );
     \WP_Mock::userFunction(
@@ -125,6 +126,60 @@ final class SignalsTest extends FacebookWordpressTestBase {
   }
 
   /**
+   * An expired nonce cannot mutate consent state.
+   */
+  public function testInvalidNonceDoesNotUpdateState() {
+    $_POST['state'] = Signals::STATE_ACTIVE;
+    $_COOKIE[ Signals::COOKIE_NAME ] = Signals::STATE_HELD;
+    \WP_Mock::userFunction( 'check_ajax_referer', array( 'args' => array( Signals::NONCE_ACTION, 'security', false ), 'return' => false ) );
+    \WP_Mock::userFunction( 'wp_send_json_error', array( 'args' => array( array( 'code' => 'invalid_nonce' ), 403 ), 'times' => 1 ) );
+    ( new Signals() )->handle_update_state();
+    $this->assertSame( Signals::STATE_HELD, $_COOKIE[ Signals::COOKIE_NAME ] );
+  }
+
+  /**
+   * A refresh must be uncached and is restricted to same-origin POSTs with
+   * the custom header; only an accepted request mints a scoped nonce.
+   *
+   * @dataProvider provideNonceRefreshRequests
+   * @param string $method HTTP method.
+   * @param string $header Refresh opt-in header.
+   * @param string $site   Fetch metadata.
+   * @param bool   $ok     Whether the request is allowed.
+   */
+  public function testNonceRefresh( $method, $header, $site, $ok ) {
+    $_SERVER['REQUEST_METHOD']             = $method;
+    $_SERVER['HTTP_X_FBPIX_NONCE_REFRESH'] = $header;
+    $_SERVER['HTTP_SEC_FETCH_SITE']        = $site;
+    $_COOKIE[ Signals::COOKIE_NAME ]       = Signals::STATE_HELD;
+    \WP_Mock::userFunction( 'nocache_headers', array( 'times' => 1 ) );
+    \WP_Mock::userFunction( 'get_http_origin', array( 'return' => 'https://example.test' ) );
+    \WP_Mock::userFunction( 'is_allowed_http_origin', array( 'args' => array( 'https://example.test' ), 'return' => 'https://example.test' ) );
+    \WP_Mock::userFunction( 'sanitize_text_field', array( 'return_arg' => 0 ) );
+    \WP_Mock::userFunction( 'wp_unslash', array( 'return_arg' => 0 ) );
+    if ( $ok ) {
+      \WP_Mock::userFunction( 'wp_create_nonce', array( 'args' => array( Signals::NONCE_ACTION ), 'return' => 'fresh', 'times' => 1 ) );
+      \WP_Mock::userFunction( 'wp_send_json_success', array( 'args' => array( array( 'nonce' => 'fresh' ) ), 'times' => 1 ) );
+    } else {
+      \WP_Mock::userFunction( 'wp_send_json_error', array( 'args' => array( array( 'code' => 'forbidden' ), 403 ), 'times' => 1 ) );
+    }
+    ( new Signals() )->handle_refresh_nonce();
+    $this->assertSame( Signals::STATE_HELD, $_COOKIE[ Signals::COOKIE_NAME ] );
+  }
+
+  /**
+   * @return array<string, array>
+   */
+  public static function provideNonceRefreshRequests() {
+    return array(
+      'same origin POST' => array( 'POST', '1', 'same-origin', true ),
+      'wrong method'     => array( 'GET', '1', 'same-origin', false ),
+      'missing header'   => array( 'POST', '', 'same-origin', false ),
+      'cross origin'     => array( 'POST', '1', 'same-site', false ),
+    );
+  }
+
+  /**
    * Helper: set up WP function mocks needed by handle_update_state().
    *
    * @param array|null $captured_payload Reference to capture wp_send_json_success payload.
@@ -134,7 +189,8 @@ final class SignalsTest extends FacebookWordpressTestBase {
     \WP_Mock::userFunction(
       'check_ajax_referer',
       array(
-        'args' => array( Signals::NONCE_ACTION, 'security' ),
+        'args'   => array( Signals::NONCE_ACTION, 'security', false ),
+        'return' => 1,
       )
     );
     \WP_Mock::userFunction(

@@ -24,7 +24,6 @@ namespace FacebookPixelPlugin\Integration;
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
 use FacebookPixelPlugin\Core\FacebookPluginUtils;
-use FacebookPixelPlugin\Utils\StringUtils;
 use FacebookPixelPlugin\Utils\WordPressUtils;
 use Override;
 
@@ -35,6 +34,9 @@ class FacebookWordpressContactForm7 extends TrackableLeadFormIntegrationBase {
 
     const PLUGIN_FILE      = 'contact-form-7/wp-contact-form-7.php';
     const INTEGRATION_NAME = 'contact-form-7';
+
+    /** Whether automatic detection keeps the first match. */
+    protected const FIRST_AUTO_MATCH_WINS = true;
 
     const AJAX_PIXEL_CONTAINER = 'contact_form_7_pxl_container';
 
@@ -197,16 +199,15 @@ class FacebookWordpressContactForm7 extends TrackableLeadFormIntegrationBase {
             $type  = $form_param['type'];
             $value = $form_param['value'];
 
+            // Keep the first non-empty match for each Lead parameter.
             if ( 'text' === $type ) {
                 if ( strpos( strtolower( $form_param['name'] ), 'name' ) !== false ) {
-                    $name                 = StringUtils::split_name( $value );
-                    $result['first_name'] = $name[0];
-                    $result['last_name']  = $name[1];
+                    $result += $this->expand_compound_lead_param( 'full_name', $value );
                 }
             } elseif ( 'tel' === $type ) {
-                $result['phone'] = $value;
+                $result += array( 'phone' => $value );
             } elseif ( 'email' === $type ) {
-                $result['email'] = $value;
+                $result += array( 'email' => $value );
             }
         }
         return $result;

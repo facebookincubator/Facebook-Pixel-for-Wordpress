@@ -106,28 +106,26 @@ class ReleaseSignalsAjax {
      * @return void
      */
     public function handle() {
+        $nonce = isset( $_SERVER['HTTP_X_FBPIX_SIGNALS_NONCE'] )
+            ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FBPIX_SIGNALS_NONCE'] ) )
+            : '';
+        if ( ! wp_verify_nonce( $nonce, Signals::NONCE_ACTION ) ) {
+            wp_send_json_error( array( 'code' => Signals::INVALID_NONCE_CODE ), 403 );
+            return;
+        }
+
         $body = json_decode( file_get_contents( 'php://input' ), true );
 
         if ( ! is_array( $body ) ) {
             wp_send_json_error( array( 'message' => 'Invalid request body.' ), 400 );
+            return;
         }
 
-        // On cached pages the nonce in the original render is stale.
-        // Gate on the signal-state cookie instead; only browsers that have been
-        // through the hold/release flow carry this cookie.
-        $signal_state = isset( $_COOKIE[ FacebookSignalState::COOKIE_NAME ] )
-            ? sanitize_text_field( wp_unslash( $_COOKIE[ FacebookSignalState::COOKIE_NAME ] ) )
-            : '';
-
-        if ( empty( $signal_state ) ) {
-            wp_send_json_error( array( 'message' => 'Missing signal state.' ), 403 );
-        }
-
-        // The browser writes `active` before it posts the queue. A `held` cookie
-        // here means the visitor withdrew after asking for the release, so the
-        // queued events must not be sent.
-        if ( ! self::is_releasable_state( $signal_state ) ) {
+        // A nonce authorizes the request, not the visitor's consent. Respect
+        // the active cookie and any server-side CMP hold on this request.
+        if ( ! self::is_releasable_state( Signals::get_signal_state() ) || FacebookSignalState::is_held() ) {
             wp_send_json_error( array( 'message' => 'Signals are held.' ), 403 );
+            return;
         }
 
         if ( $this->is_rate_limited() ) {
@@ -180,11 +178,25 @@ class ReleaseSignalsAjax {
         $this->restore_superglobal_value( '_COOKIE', '_fbp', $restore_cookie_fbp );
         $this->restore_superglobal_value( '_COOKIE', '_fbc', $restore_cookie_fbc );
 
-        $sent_event_ids = array();
+        $sent_event_ids     = array();
+        $deferred_event_ids = array();
         if ( ! empty( $events_to_send ) ) {
             $this->record_rate_limit_usage( count( $events_to_send ) );
-            $result         = $this->capi->send( $events_to_send, Capi::CAPI_SYNC );
-            $sent_event_ids = self::acknowledged_event_ids( $events_to_send, $result );
+            $result             = $this->capi->send( $events_to_send, Capi::CAPI_SYNC );
+            $sent_event_ids     = self::acknowledged_event_ids( $events_to_send, $result );
+            $deferred_event_ids = self::deferred_event_ids( $events_to_send, $result );
+            foreach ( $sent_event_ids as $sent_event_id ) {
+                /**
+                 * Fires when CAPI acknowledges a queued event after consent.
+                 *
+                 * @param string $sent_event_id The event ID acknowledged by CAPI.
+                 */
+                do_action( 'facebook_pixel_released_event_sent', $sent_event_id );
+            }
+            foreach ( $deferred_event_ids as $deferred_event_id ) {
+                // The browser will replay its side; the worker confirms CAPI separately.
+                do_action( 'facebook_pixel_released_event_deferred', $deferred_event_id );
+            }
         }
 
         // Return fresh user_info so JS can initialise fbq with correct AAM data
@@ -201,15 +213,16 @@ class ReleaseSignalsAjax {
 
         wp_send_json_success(
             array(
-                'fbp'            => ServerEventFactory::get_fbp_value(),
-                'fbc'            => ServerEventFactory::get_fbc_value(),
-                'sent_count'     => count( $sent_event_ids ),
+                'fbp'                => ServerEventFactory::get_fbp_value(),
+                'fbc'                => ServerEventFactory::get_fbc_value(),
+                'sent_count'         => count( $sent_event_ids ),
                 // The browser drops exactly these from its queue. Events over the
                 // MAX_EVENTS cap, rejected by validate_event(), or whose delivery
                 // the transport did not confirm are not listed, so a later
                 // release can still deliver them.
-                'sent_event_ids' => $sent_event_ids,
-                'user_info'      => $user_info,
+                'sent_event_ids'     => $sent_event_ids,
+                'deferred_event_ids' => $deferred_event_ids,
+                'user_info'          => $user_info,
             )
         );
     }
@@ -217,12 +230,12 @@ class ReleaseSignalsAjax {
     /**
      * Whether a signal-state cookie value allows queued events to be released.
      *
-     * @param string $signal_state Cookie value.
+     * @param string|null $signal_state Cookie value.
      *
      * @return bool
      */
     public static function is_releasable_state( $signal_state ) {
-        return '' !== $signal_state && Signals::STATE_HELD !== $signal_state;
+        return Signals::STATE_ACTIVE === $signal_state;
     }
 
     /**
@@ -251,13 +264,27 @@ class ReleaseSignalsAjax {
             return array();
         }
 
-        if ( isset( $result['events_received'] ) && is_numeric( $result['events_received'] )
-            && (int) $result['events_received'] < count( $sent ) ) {
-            // The API accepted fewer events than went out; which ones is unknown.
+        if ( ( $result['events_received'] ?? null ) !== count( $sent ) ) {
+            // Only a full receipt confirms which events Meta accepted.
             return array();
         }
 
         return array_values( array_intersect( self::get_event_ids( $events ), $sent ) );
+    }
+
+    /**
+     * Reports durable handoff separately from confirmed CAPI delivery.
+     *
+     * @param Event[]    $events Original submitted events.
+     * @param array|null $result Sender outcome.
+     * @return string[]
+     */
+    public static function deferred_event_ids( array $events, $result ) {
+        $ids = $result['deferred_event_ids'] ?? null;
+        if ( ! is_array( $ids ) ) {
+            return array();
+        }
+        return array_values( array_intersect( self::get_event_ids( $events ), array_filter( $ids, 'is_string' ) ) );
     }
 
     /**

@@ -5,6 +5,7 @@
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; version 2 of the License.
+ *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
@@ -15,18 +16,17 @@
 
 namespace FacebookPixelPlugin\Core;
 
-defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
-
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event;
+
+defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
 /**
  * Class ServerEventAsyncTask
  */
 class ServerEventAsyncTask extends \WP_Async_Task {
     /**
-     * The WordPress action that triggers a background (out-of-band) CAPI send.
-     * Firing `do_action( self::ACTION, $events, count( $events ) )` hands the
-     * events to this task's non-blocking postback.
+     * WordPress action for a non-blocking CAPI postback. Callers can pass one
+     * Event or a flat array of Events.
      *
      * @var string
      */
@@ -47,6 +47,14 @@ class ServerEventAsyncTask extends \WP_Async_Task {
     private $tracking_facade;
 
     /**
+     * Normalized events accumulated across calls to the public action.
+     * WP_Async_Task keeps only the last prepared payload before shutdown.
+     *
+     * @var array
+     */
+    private $pending_events = array();
+
+    /**
      * Registers the async-task hooks and stores the tracking facade used to send
      * the events in the background postback.
      *
@@ -58,120 +66,77 @@ class ServerEventAsyncTask extends \WP_Async_Task {
     }
 
     /**
-     * Converts the normalized user data to the keys used in UserData.
+     * Prepares a flat list of normalized events for the postback. The optional
+     * legacy count argument does not determine the shape of the payload.
      *
-     * Normalized user data is an array of key => value pairs
-     * where the key is a normalized version of the user data field name
-     * and the value is the value of the field.
-     *
-     * This function takes that array and converts it to
-     * the format used by UserData.
-     *
-     * @param array $user_data_normalized The normalized user data.
-     *
-     * @return array The converted user data.
-     */
-    private function convert_user_data( $user_data_normalized ) {
-        return ServerEventFactory::map_user_data_keys( $user_data_normalized );
-    }
-
-    /**
-     * Converts an array representation of an event into an Event object.
-     *
-     * This function takes an array that represents an event and
-     * converts it into
-     * an instance of the `Event` class. If the array contains `user_data`, a
-     * `UserData` object is created and associated with the event. Similarly, if
-     * `custom_data` is present, a `CustomData` object is created and
-     * associated.
-     * This includes handling nested `contents` and additional custom properties
-     * like `fb_integration_tracking`.
-     *
-     * @param array $event_as_array The array representing the event.
-     * @return Event The constructed Event object.
-     */
-    private function convert_array_to_event( $event_as_array ) {
-        return ServerEventFactory::create_from_array( $event_as_array );
-    }
-
-    /**
-     * Prepares event data for processing.
-     *
-     * This function takes an input array of events, normalizes each event,
-     * and encodes the data into a base64 JSON string. If the input data
-     * contains only a single event, it is wrapped in an array for consistency.
-     *
-     * @param array $data The input data containing events and the number
-     *                    of events. The format is expected to be an array
-     *                    where the first element is the event(s) and the
-     *                    second element is the number of events.
-     *
-     * @return array An associative array containing 'event_data', a base64
-     *               encoded JSON string of the events, and 'num_events',
-     *               the number of events processed.
-     *
-     * @throws \Exception If there was an preprocessing error.
+     * @param array $data Action arguments, with one Event or an array of Events first.
+     * @return array The encoded batch and its actual count.
+     * @throws \InvalidArgumentException If the action payload is not an Event batch.
+     * @throws \RuntimeException Aborts launch without replacing an earlier valid payload.
      */
     protected function prepare_data( $data ) {
+        $events = $data[0] ?? array();
+        $events = is_array( $events ) ? $events : array( $events );
+
         try {
-            if ( ! empty( $data ) ) {
-            $num_events = $data[1];
-            $events     = $data[0];
-            if ( 1 === $num_events ) {
-                $events = array( $events );
+            if ( empty( $events ) ) {
+                throw new \InvalidArgumentException( 'Missing CAPI events.' );
             }
-            $events_as_array = array();
+
+            $events_as_array = $this->pending_events;
             foreach ( $events as $event ) {
+                if ( ! $event instanceof Event ) {
+                    throw new \InvalidArgumentException( 'Expected a flat batch of CAPI events.' );
+                }
                 $events_as_array[] = $event->normalize();
             }
-            return array(
-                'event_data' =>
-                base64_encode( // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode
-                    wp_json_encode( $events_as_array )
-                ),
-                'num_events' => $data[1],
-            );
+            $encoded = wp_json_encode( $events_as_array );
+            if ( false === $encoded ) {
+                throw new \RuntimeException( 'Could not encode the CAPI event batch.' );
             }
-        } catch ( \Exception $ex ) {
-            throw $ex;
+        } catch ( \Throwable $error ) {
+            // The parent catches Exception, but not Error (including TypeError).
+            throw new \RuntimeException( 'Could not prepare the CAPI event postback.' );
         }
 
-        return array();
+        $this->pending_events = $events_as_array;
+        return array(
+            'event_data' => base64_encode( $encoded ), // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode
+            'num_events' => count( $events_as_array ),
+        );
     }
 
     /**
-     * Process the events sent via the AJAX action.
+     * Reconstructs and dispatches a postback as one synchronous CAPI batch.
      *
-     * This function decodes the JSON string sent in the $_POST['event_data']
-     * and processes the events as an array of Event objects.
-     *
-     * @see FacebookTrackingFacade::$capi
-     *
-     * @throws \Exception If there was an preprocessing error.
+     * @return void
      */
     protected function run_action() {
-        $num_events = isset( $_POST['num_events'] ) ? // phpcs:ignore WordPress.Security.NonceVerification.Missing
-        sanitize_text_field(
-            wp_unslash( $_POST['num_events'] ) // phpcs:ignore WordPress.Security.NonceVerification.Missing
-        ) : null;
-        if ( 0 === $num_events ) {
-            return;
+        try {
+            // WP_Async_Task verifies its postback nonce before calling run_action().
+            $event_data = $_POST['event_data'] ?? null; // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.MissingUnslash,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+            if ( ! is_string( $event_data ) || '' === $event_data ) {
+                return;
+            }
+            $decoded = base64_decode( wp_unslash( $event_data ), true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode
+            if ( false === $decoded ) {
+                return;
+            }
+            $events_as_array = json_decode( $decoded, true );
+            if ( ! is_array( $events_as_array ) || empty( $events_as_array ) || array_values( $events_as_array ) !== $events_as_array ) {
+                return;
+            }
+
+            $events = array();
+            foreach ( $events_as_array as $event_as_array ) {
+                if ( ! is_array( $event_as_array ) || ! is_string( $event_as_array['event_name'] ?? null ) || '' === $event_as_array['event_name'] ) {
+                    return;
+                }
+                $events[] = ServerEventFactory::create_from_array( $event_as_array );
+            }
+            $this->tracking_facade->track_server_event( $events, FacebookTrackingFacade::SERVER_SYNC );
+        } catch ( \Throwable $error ) {
+            ( new Logger() )->error( 'Meta Pixel: Could not process the CAPI event postback.' );
         }
-        $events_as_array = json_decode(
-            base64_decode( // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-                isset( $_POST['event_data'] ) // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-                ? $_POST['event_data'] : null // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode, WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-            ),
-            true
-        );
-        if ( ! $events_as_array ) {
-            return;
-        }
-        $events = array();
-        foreach ( $events_as_array as $event_as_array ) {
-            $event    = $this->convert_array_to_event( $event_as_array );
-            $events[] = $event;
-        }
-        $this->tracking_facade->track_server_event( $events, FacebookTrackingFacade::SERVER_SYNC );
     }
 }

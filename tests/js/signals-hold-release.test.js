@@ -102,7 +102,7 @@ function consentCalls() {
  *
  * @param {string|null} cookie Initial state cookie, as the server would have set it.
  */
-function bootPage(cookie) {
+function bootPage(cookie, config = {}, bridge) {
   delete window.FacebookSignal;
   delete window.fbwcsignal;
   clearStateCookie();
@@ -114,9 +114,13 @@ function bootPage(cookie) {
     ajaxUrl: '/wp-admin/admin-ajax.php',
     signalsAction: 'fbpix_set_pixel_signals',
     signalsNonce: 'nonce',
+    nonceAction: 'fbpix_refresh_signals_nonce',
   };
 
   new Function(SCRIPT)();
+  if (bridge) {
+    new Function(bridge)();
+  }
   window.FacebookSignal.init({
     held: false,
     ajaxUrl: '/wp-admin/admin-ajax.php',
@@ -124,6 +128,7 @@ function bootPage(cookie) {
     pixelId: '123',
     attribution: {},
     capig: '0',
+    ...config,
   });
   window.FacebookSignal.initPixel('123', {}, { agent: 'test-agent' });
 
@@ -138,8 +143,34 @@ function releaseRequests() {
 
 function stateRequests() {
   return FakeXHR.instances.filter(
-    (xhr) => xhr.url.indexOf('action=fbpix_release_signals') === -1,
+    (xhr) => xhr.body.indexOf('action=fbpix_set_pixel_signals&') === 0,
   );
+}
+
+function refreshRequests() {
+  return FakeXHR.instances.filter(
+    (xhr) => xhr.body === 'action=fbpix_refresh_signals_nonce',
+  );
+}
+
+function cmpBridge(name) {
+  const guide = fs.readFileSync(
+    path.join(ROOT, 'docs', `hold-release-signals-${name}.md`),
+    'utf8',
+  );
+  return guide.match(/<<<'JS'\n([\s\S]+?)\nJS;/)[1];
+}
+
+const invalidNonce = { success: false, data: { code: 'invalid_nonce' } };
+
+function queueActiveHtml(signal) {
+  signal.queueEvent({ event_name: 'PageView', cacheable: true });
+  signal.queueEvent({
+    event_name: 'ViewContent',
+    event_id: 'id-from-html',
+    fresh_event_id: true,
+    cacheable: true,
+  });
 }
 
 function postedEvents(xhr) {
@@ -164,6 +195,225 @@ describe('Signal hold/release browser runtime', () => {
     delete window.FacebookSignal;
     delete window.fbwcsignal;
     clearStateCookie();
+    document.cookie = 'cookieyes-consent=;max-age=0;path=/';
+    delete window.cmplz_has_consent;
+    jest.restoreAllMocks();
+  });
+
+  describe('cached HTML and CMP consent', () => {
+    function captureListeners() {
+      const listeners = {};
+      jest
+        .spyOn(document, 'addEventListener')
+        .mockImplementation((name, callback) => {
+          listeners[name] = callback;
+        });
+      jest
+        .spyOn(window, 'addEventListener')
+        .mockImplementation((name, callback) => {
+          listeners[name] = callback;
+        });
+      return listeners;
+    }
+
+    it.each([null, 'active'])(
+      'holds active CookieYes HTML with an unset choice and Meta state %s',
+      async (state) => {
+        const listeners = captureListeners();
+        document.cookie =
+          'cookieyes-consent=action:no%2Cadvertisement:yes;path=/';
+        const signal = bootPage(
+          state,
+          { requiresConsent: true },
+          cmpBridge('cookieyes'),
+        );
+        queueActiveHtml(signal);
+        expect(consentCalls()).toEqual(['revoke']);
+        expect(fbqCalls('init')).toHaveLength(0);
+        expect(fbqCalls('track')).toHaveLength(0);
+        expect(FakeXHR.instances).toHaveLength(0);
+        expect(signal._queue.map((event) => event.event_name)).toEqual([
+          'PageView',
+          'ViewContent',
+        ]);
+
+        document.cookie =
+          'cookieyes-consent=action%3Ayes%2Cadvertisement%3Ayes;path=/';
+        listeners.cookieyes_consent_update();
+        stateRequests()[0].respond(200, {
+          success: true,
+          data: { state: 'active' },
+        });
+        await flushPromises();
+        const events = postedEvents(releaseRequests()[0]);
+        expect(events[1].event_id).not.toBe('id-from-html');
+        releaseRequests()[0].respond(200, { success: true, data: {} });
+        await flushPromises();
+        expect(consentCalls()).toEqual(['revoke', 'grant']);
+        expect(
+          fbqCalls('track').map((call) => [call[1], call[3].eventID]),
+        ).toEqual(events.map((event) => [event.event_name, event.event_id]));
+      },
+    );
+
+    it('honors a stored advertisement allowance even when the cached state says held', () => {
+      captureListeners();
+      document.cookie =
+        'cookieyes-consent=action:yes%2Cadvertisement:yes;path=/';
+      const signal = bootPage(
+        'held',
+        { requiresConsent: true, held: true },
+        cmpBridge('cookieyes'),
+      );
+      queueActiveHtml(signal);
+      expect(consentCalls()).toEqual(['grant']);
+      expect(fbqCalls('track')).toHaveLength(2);
+      expect(FakeXHR.instances).toHaveLength(0);
+    });
+
+    it('queues warmup HTML until Complianz supplies positive browser consent', async () => {
+      const listeners = captureListeners();
+      const signal = bootPage(
+        'active',
+        { requiresConsent: true, cacheWarmup: true },
+        cmpBridge('complianz'),
+      );
+      queueActiveHtml(signal);
+      expect(fbqCalls('track')).toHaveLength(0);
+      expect(signal.isStalePage()).toBe(true);
+      window.cmplz_has_consent = () => false;
+      listeners.load();
+      expect(FakeXHR.instances).toHaveLength(0);
+      window.cmplz_has_consent = (category) => category === 'marketing';
+      listeners.cmplz_status_change({
+        detail: { category: 'marketing', value: 'allow' },
+      });
+      stateRequests()[0].respond(200, {
+        success: true,
+        data: { state: 'active' },
+      });
+      await flushPromises();
+      expect(postedEvents(releaseRequests()[0])).toHaveLength(2);
+      releaseRequests()[0].respond(200, { success: true, data: {} });
+      await flushPromises();
+      expect(fbqCalls('track').map((call) => call[1])).toEqual([
+        'PageView',
+        'ViewContent',
+      ]);
+    });
+
+    it('fails closed if the configured bridge did not load', async () => {
+      const signal = bootPage('active', { requiresConsent: true });
+      queueActiveHtml(signal);
+      await expect(window.fbwcsignal.release()).rejects.toThrow(
+        'Browser consent',
+      );
+      expect(fbqCalls('track')).toHaveLength(0);
+      expect(FakeXHR.instances).toHaveLength(0);
+    });
+
+    it('preserves a fresh deduplication ID for ordinary guests but not warmup HTML', () => {
+      queueActiveHtml(bootPage(null));
+      queueActiveHtml(bootPage(null, { cacheWarmup: true }));
+      const viewContent = fbqCalls('track').filter(
+        (call) => call[1] === 'ViewContent',
+      );
+      expect(viewContent[0][3]).toEqual({ eventID: 'id-from-html' });
+      expect(viewContent[1][3]).toBeUndefined();
+    });
+  });
+
+  describe('cached nonce recovery', () => {
+    it('fetches a fresh nonce then retries the state request and releases the same queued events', async () => {
+      const signal = bootPage('held');
+      queueActiveHtml(signal);
+      const pending = window.fbwcsignal.release();
+      stateRequests()[0].respond(403, invalidNonce);
+      await flushPromises();
+      const refresh = refreshRequests()[0];
+      expect(refresh.method).toBe('POST');
+      expect(refresh.headers['X-FBPix-Nonce-Refresh']).toBe('1');
+      expect(refresh.headers['Cache-Control']).toBe('no-cache');
+      expect(new URL(refresh.url).origin).toBe(window.location.origin);
+      refresh.respond(200, { success: true, data: { nonce: 'fresh' } });
+      await flushPromises();
+      expect(stateRequests()[1].body).toContain('security=fresh');
+      stateRequests()[1].respond(200, {
+        success: true,
+        data: { state: 'active' },
+      });
+      await flushPromises();
+      const release = releaseRequests()[0];
+      expect(release.headers['X-FBPix-Signals-Nonce']).toBe('fresh');
+      expect(postedEvents(release)).toHaveLength(2);
+      release.respond(200, { success: true, data: {} });
+      await pending;
+      expect(fbqCalls('track')).toHaveLength(2);
+    });
+
+    it('retries a queue POST only once, without losing IDs or granting on failure', async () => {
+      const signal = bootPage('held');
+      queueActiveHtml(signal);
+      const pending = signal.release();
+      const failed = expect(pending).rejects.toThrow('403');
+      const events = postedEvents(releaseRequests()[0]);
+      releaseRequests()[0].respond(403, invalidNonce);
+      await flushPromises();
+      refreshRequests()[0].respond(200, {
+        success: true,
+        data: { nonce: 'fresh' },
+      });
+      await flushPromises();
+      expect(
+        postedEvents(releaseRequests()[1]).map((event) => event.event_id),
+      ).toEqual(events.map((event) => event.event_id));
+      releaseRequests()[1].respond(403, invalidNonce);
+      await failed;
+      expect(refreshRequests()).toHaveLength(1);
+      expect(signal._queue).toHaveLength(2);
+      expect(readStateCookie()).toBe('held');
+      expect(consentCalls()).toEqual(['revoke']);
+    });
+
+    it('does not retry a consent rejection or unsuccessful JSON', async () => {
+      const signal = bootPage('held');
+      queueActiveHtml(signal);
+      for (const status of [403, 200]) {
+        const pending = signal.release();
+        const failed = expect(pending).rejects.toThrow(String(status));
+        releaseRequests()
+          .at(-1)
+          .respond(status, {
+            success: false,
+            data: { message: 'Signals are held.' },
+          });
+        await failed;
+      }
+      expect(refreshRequests()).toHaveLength(0);
+      expect(signal._queue).toHaveLength(2);
+      expect(fbqCalls('track')).toHaveLength(0);
+    });
+
+    it('does not retry after withdrawal during the nonce refresh', async () => {
+      const signal = bootPage('held');
+      queueActiveHtml(signal);
+      const pending = signal.release();
+      const failed = expect(pending).rejects.toThrow('403');
+      releaseRequests()[0].respond(403, invalidNonce);
+      await flushPromises();
+      signal.hold();
+      refreshRequests()[0].respond(
+        200,
+        { success: true, data: { nonce: 'fresh' } },
+        {
+          setCookie: `${STATE_COOKIE}=active;path=/`,
+        },
+      );
+      await failed;
+      expect(readStateCookie()).toBe('held');
+      expect(releaseRequests()).toHaveLength(1);
+      expect(fbqCalls('track')).toHaveLength(0);
+    });
   });
 
   describe('FacebookSignal.release()', () => {

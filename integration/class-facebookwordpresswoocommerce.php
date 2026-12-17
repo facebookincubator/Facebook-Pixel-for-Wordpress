@@ -23,7 +23,11 @@ namespace FacebookPixelPlugin\Integration;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
+use FacebookPixelPlugin\Core\CapiRetryQueue;
 use FacebookPixelPlugin\Core\FacebookPluginUtils;
+use FacebookPixelPlugin\Core\FacebookSignalState;
+use FacebookPixelPlugin\Core\ReleaseSignalsAjax;
+use FacebookPixelPlugin\Utils\ThirdPartyIntegrationsUtil;
 use FacebookPixelPlugin\Utils\WordPressUtils;
 use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Content;
 use FacebookPixelPlugin\Integration\Helpers\WooCommerceIntegrationHelper;
@@ -39,6 +43,12 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
 
     const FB_ID_PREFIX         = 'wc_post_id_';
     const AJAX_PIXEL_CONTAINER = 'fb-pxl-ajax-code';
+
+    private const PURCHASE_PIXEL_META   = '_fbpix_purchase_pixel_queued';
+    private const PURCHASE_CAPI_META    = '_fbpix_purchase_capi_sent';
+    private const PURCHASE_EVENT_PREFIX = 'wc_purchase_';
+    private const PENDING_PURCHASE_KEY  = 'fbpix_pending_';
+
     /**
      * Registers the WordPress action hooks used to track WooCommerce events
      * (initiate checkout, add to cart, purchase and view content). Tracking is
@@ -84,9 +94,12 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
 
         add_action(
             'woocommerce_payment_complete',
-            array( $this, 'track_purchase_event' ),
+            array( $this, 'track_payment_complete_event' ),
             40
         );
+        add_action( 'facebook_pixel_released_event_sent', array( $this, 'mark_released_purchase_event' ) );
+        add_action( 'facebook_pixel_released_event_deferred', array( $this, 'remember_released_purchase_event' ) );
+        add_action( 'facebook_pixel_deferred_event_sent', array( $this, 'mark_deferred_purchase_event' ) );
 
         add_action(
             'woocommerce_after_single_product',
@@ -118,16 +131,166 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
     }
 
     /**
-     * Generates and sends a Purchase event for the given order through both the
-     * Conversions API and the Pixel.
+     * Tracks an order from the thank-you page, including the browser Pixel.
      *
      * @param int $order_id The WooCommerce order ID.
      * @return void
      */
     public function track_purchase_event( $order_id ) {
-        // Page-render event: use the current (thank-you page) URL, not the referrer.
-        $event = $this->generate_event( 'Purchase', $this->get_purchase_event_data( $order_id ), false );
-        $this->deliver( $event, self::BROWSER_INLINE );
+        $this->track_order_purchase( $order_id, true );
+    }
+
+    /**
+     * Tracks payment callbacks via CAPI; there may be no browser on this request.
+     *
+     * @param int $order_id The WooCommerce order ID.
+     * @return void
+     */
+    public function track_payment_complete_event( $order_id ) {
+        $this->track_order_purchase( $order_id, false );
+    }
+
+    /**
+     * Sends only channels that have not already handled this order. Both hooks
+     * use the same opaque ID so the Pixel and CAPI pair, even if the hooks race.
+     *
+     * @param int  $order_id     The WooCommerce order ID.
+     * @param bool $with_browser Whether this is a thank-you page render.
+     * @return void
+     */
+    private function track_order_purchase( $order_id, $with_browser ) {
+        if ( ! $order_id || ! $this->signals->is_enabled() ) {
+            return;
+        }
+
+        $order = WooCommerceIntegrationHelper::get_order( $order_id );
+        if ( ! $order ) {
+            return;
+        }
+
+        $send_browser = $with_browser && ! $order->get_meta( self::PURCHASE_PIXEL_META );
+        $send_capi    = ! $order->get_meta( self::PURCHASE_CAPI_META );
+        if ( ! $send_browser && ! $send_capi ) {
+            return;
+        }
+
+        $event = $this->generate_event( 'Purchase', $this->get_purchase_event_data( $order ), false );
+        $id    = self::get_purchase_event_id( $order_id, $order );
+        $event->setEventId( $id );
+
+        if ( $send_capi && (int) get_transient( self::PENDING_PURCHASE_KEY . $id ) && CapiRetryQueue::is_pending( $id ) ) {
+            $send_capi = false;
+            if ( ! $send_browser ) {
+                return;
+            }
+        }
+
+        $held = FacebookSignalState::should_suppress_frontend_send();
+        if ( $held && $send_browser && $send_capi && ! WordPressUtils::is_cacheable_response() ) {
+            // Match consent-release receipts to a real order without trusting
+            // an order ID supplied by the public AJAX client.
+            set_transient( self::PENDING_PURCHASE_KEY . $id, (int) $order_id, ReleaseSignalsAjax::MAX_EVENT_AGE );
+        }
+        $result = $this->deliver(
+            $event,
+            $send_browser ? self::BROWSER_INLINE : self::BROWSER_NONE,
+            $send_capi ? self::SERVER_SYNC : self::SERVER_NONE
+        );
+
+        // Do not suppress future attempts if the CAPI send failed or a held
+        // browser event was only queued: the visitor may reload before consent.
+        $browser_queued = $send_browser && ! $held;
+        $capi_sent      = ! empty( $result['success'] ) && ! empty( $result['events_received'] )
+            && in_array( $id, $result['sent_event_ids'] ?? array(), true );
+        if ( in_array( $id, $result['deferred_event_ids'] ?? array(), true ) ) {
+            self::remember_deferred_order( $id, $order_id );
+        }
+        if ( $browser_queued ) {
+            $order->update_meta_data( self::PURCHASE_PIXEL_META, 'yes' );
+        }
+        if ( $capi_sent ) {
+            $order->update_meta_data( self::PURCHASE_CAPI_META, 'yes' );
+        }
+        if ( $browser_queued || $capi_sent ) {
+            // WooCommerce CRUD works with both HPOS and legacy order storage.
+            $order->save_meta_data();
+        }
+    }
+
+    /**
+     * Derives an opaque, order-specific ID for all delivery paths.
+     *
+     * @param int       $order_id The WooCommerce order ID.
+     * @param \WC_Order $order    The WooCommerce order.
+     * @return string
+     */
+    private static function get_purchase_event_id( $order_id, $order ) {
+        return self::PURCHASE_EVENT_PREFIX . hash( 'sha256', (int) $order_id . ':' . $order->get_order_key() );
+    }
+
+    /**
+     * Extends the verified order association when the release is durably queued.
+     *
+     * @param string $event_id The deferred event ID.
+     * @return void
+     */
+    public function remember_released_purchase_event( $event_id ) {
+        if ( 0 === strpos( $event_id, self::PURCHASE_EVENT_PREFIX ) ) {
+            $order_id = (int) get_transient( self::PENDING_PURCHASE_KEY . $event_id );
+            if ( $order_id ) {
+                self::remember_deferred_order( $event_id, $order_id );
+            }
+        }
+    }
+
+    /**
+     * Retains a deferred Purchase's association with its order.
+     *
+     * @param string $event_id The deferred event ID.
+     * @param int    $order_id The associated WooCommerce order ID.
+     * @return void
+     */
+    private static function remember_deferred_order( $event_id, $order_id ) {
+        set_transient( self::PENDING_PURCHASE_KEY . $event_id, (int) $order_id, CapiRetryQueue::RETENTION_SECONDS );
+    }
+
+    /**
+     * Marks only CAPI delivered; a background worker cannot observe the Pixel.
+     *
+     * @param string $event_id The acknowledged event ID.
+     * @return void
+     */
+    public function mark_deferred_purchase_event( $event_id ) {
+        $this->mark_released_purchase_event( $event_id, false );
+    }
+
+    /**
+     * Records a Purchase after CAPI acknowledges it.
+     *
+     * @param string $event_id The acknowledged event ID.
+     * @param bool   $browser  Whether the release response also replays the Pixel.
+     * @return void
+     */
+    public function mark_released_purchase_event( $event_id, $browser = true ) {
+        if ( 0 !== strpos( $event_id, self::PURCHASE_EVENT_PREFIX ) ) {
+            return;
+        }
+        $key      = self::PENDING_PURCHASE_KEY . $event_id;
+        $order_id = (int) get_transient( $key );
+        if ( ! $order_id ) {
+            return;
+        }
+        $order = WooCommerceIntegrationHelper::get_order( $order_id );
+        if ( ! $order || ! hash_equals( self::get_purchase_event_id( $order_id, $order ), $event_id ) ) {
+            return;
+        }
+
+        $order->update_meta_data( self::PURCHASE_CAPI_META, 'yes' );
+        if ( $browser ) {
+            $order->update_meta_data( self::PURCHASE_PIXEL_META, 'yes' );
+        }
+        $order->save_meta_data();
+        delete_transient( $key );
     }
 
     /**
@@ -157,7 +320,7 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
         $event_data['content_name']     = $product->get_title();
         $event_data['content_ids']      = array( $product_id );
         $event_data['contents']         = array( $content );
-        $event_data['content_category'] = self::getProductCategory( $product_id );
+        $event_data['content_category'] = self::getProductCategory( $product->get_id() );
 
         return array_filter( $event_data );
     }
@@ -178,7 +341,7 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
             $product_id,
             'product_cat'
         );
-        return ! empty( $categories ) && count( $categories ) > 0 ? $categories[0]->name : null;
+        return is_array( $categories ) && ! empty( $categories ) ? $categories[0]->name : null;
     }
 
     /**
@@ -266,12 +429,10 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
      * including billing PII, content type, currency, value, content IDs and the
      * list of purchased contents.
      *
-     * @param int $order_id The WooCommerce order ID.
+     * @param \WC_Order $order The WooCommerce order.
      * @return array The Purchase event data.
      */
-    private function get_purchase_event_data( $order_id ) {
-        $order = WooCommerceIntegrationHelper::get_order( $order_id );
-
+    private function get_purchase_event_data( $order ) {
         $content_type = 'product';
         $product_ids  = array();
         $contents     = array();
@@ -443,22 +604,9 @@ class FacebookWordpressWooCommerce extends TrackableIntegrationBase {
      * @since 1.0.0
      */
     private static function is_facebook_for_woocommerce_active() {
-        $is_active = in_array(
-            'facebook-for-woocommerce/facebook-for-woocommerce.php',
-            get_option( 'active_plugins' ),
-            true
+        return ThirdPartyIntegrationsUtil::is_integration_available(
+            'facebook-for-woocommerce/facebook-for-woocommerce.php'
         );
-
-        return $is_active;
-        // TODO: What to do about ajax calls?
-        // TODO: Do we need to check if fb-for-woo is actually connected, or just check if active?
-        // if ( ! $is_active ) {
-        // return false;
-        // }
-        // if ( ! function_exists( 'facebook_for_woocommerce' ) ) {
-        // We'll need to activate it?
-        // } else {
-        // return facebook_for_woocommerce()->get_connection_handler()->is_connected();.
     }
 
     /**

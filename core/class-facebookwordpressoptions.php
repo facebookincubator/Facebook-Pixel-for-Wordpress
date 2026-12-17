@@ -60,6 +60,13 @@ class FacebookWordpressOptions {
      * @var AdsPixelSettings|null
      */
     private static $aam_settings = null;
+
+    /**
+     * Cache that keeps the AAM settings from Meta.
+     *
+     * @var AamSettingsCache|null
+     */
+    private static $aam_settings_cache = null;
     /**
      * Whether CAPI integration is enabled.
      *
@@ -106,6 +113,17 @@ class FacebookWordpressOptions {
         self::set_capi_integration_events_filter();
         self::set_capi_pii_caching_status();
         self::set_capig();
+    }
+
+    /**
+     * Reloads only the stored connection settings, for long-running code
+     * such as WP-Cron callbacks that must not act on settings changed since
+     * the request began. Unlike initialize(), it makes no network requests.
+     *
+     * @return void
+     */
+    public static function reload_connection_settings() {
+        self::init_options();
     }
 
     /**
@@ -595,55 +613,25 @@ class FacebookWordpressOptions {
     }
 
     /**
-     * Retrieves the AdsPixelSettings object from the AAM settings.
-     *
-     * This method first checks if there are any AAM settings cached in the
-     * WordPress database. If there are, they are converted into an
-     * AdsPixelSettings object and returned. If there are no cached
-     * settings, the method fetches the settings from the Facebook
-     * domain and caches them in the WordPress
-     * database if they are not null.
+     * Sets the AAM settings of the MBE pixel from the cache, which fetches
+     * them from Meta only when due.
      *
      * @return void
      */
     private static function set_fbe_based_aam_settings() {
-        $installed_pixel   = self::get_pixel_id();
-        $settings_as_array =
-        get_transient( FacebookPluginConfig::AAM_SETTINGS_KEY );
-        if ( false !== $settings_as_array ) {
-            $aam_settings = new AdsPixelSettings();
-            $aam_settings->setPixelId( $settings_as_array['pixelId'] );
-            $aam_settings->setEnableAutomaticMatching(
-                $settings_as_array['enableAutomaticMatching']
-            );
-            $aam_settings->setEnabledAutomaticMatchingFields(
-                $settings_as_array['enabledAutomaticMatchingFields']
-            );
-            if ( $installed_pixel == $aam_settings->getPixelId() ) { // phpcs:ignore Universal.Operators.StrictComparisons
-            self::$aam_settings = $aam_settings;
-            }
+        self::$aam_settings = self::aam_settings_cache()->get( self::get_pixel_id() );
+    }
+
+    /**
+     * Returns the cache that keeps the AAM settings from Meta.
+     *
+     * @return AamSettingsCache
+     */
+    private static function aam_settings_cache() {
+        if ( null === self::$aam_settings_cache ) {
+            self::$aam_settings_cache = new AamSettingsCache();
         }
-        if ( ! self::$aam_settings ) {
-            $refresh_interval =
-            self::AAM_SETTINGS_REFRESH_IN_MINUTES * MINUTE_IN_SECONDS;
-            $aam_settings     =
-            AdsPixelSettings::buildFromPixelId( $installed_pixel );
-            if ( $aam_settings ) {
-                $settings_as_array = array(
-                    'pixelId'                        => $aam_settings->getPixelId(),
-                    'enableAutomaticMatching'        =>
-                    $aam_settings->getEnableAutomaticMatching(),
-                    'enabledAutomaticMatchingFields' =>
-                    $aam_settings->getEnabledAutomaticMatchingFields(),
-                );
-                set_transient(
-                    FacebookPluginConfig::AAM_SETTINGS_KEY,
-                    $settings_as_array,
-                    $refresh_interval
-                );
-                self::$aam_settings = $aam_settings;
-            }
-        }
+        return self::$aam_settings_cache;
     }
 
     /**
@@ -705,46 +693,10 @@ class FacebookWordpressOptions {
 
     /**
      * Sets AAM settings based on the FBL4B pixel.
-     * Uses the same transient cache as FBE but reads from the active pixel.
+     * Uses the same cache as FBE but reads from the active pixel.
      */
     private static function set_fbl4b_based_aam_settings() {
-        $installed_pixel   = self::get_fbl4b_pixel_id();
-        $settings_as_array =
-        get_transient( FacebookPluginConfig::AAM_SETTINGS_KEY );
-        if ( false !== $settings_as_array ) {
-            $aam_settings = new AdsPixelSettings();
-            $aam_settings->setPixelId( $settings_as_array['pixelId'] );
-            $aam_settings->setEnableAutomaticMatching(
-                $settings_as_array['enableAutomaticMatching']
-            );
-            $aam_settings->setEnabledAutomaticMatchingFields(
-                $settings_as_array['enabledAutomaticMatchingFields']
-            );
-            if ( $installed_pixel == $aam_settings->getPixelId() ) { // phpcs:ignore Universal.Operators.StrictComparisons
-                self::$aam_settings = $aam_settings;
-            }
-        }
-        if ( ! self::$aam_settings ) {
-            $refresh_interval =
-            self::AAM_SETTINGS_REFRESH_IN_MINUTES * MINUTE_IN_SECONDS;
-            $aam_settings     =
-            AdsPixelSettings::buildFromPixelId( $installed_pixel );
-            if ( $aam_settings ) {
-                $settings_as_array = array(
-                    'pixelId'                        => $aam_settings->getPixelId(),
-                    'enableAutomaticMatching'        =>
-                    $aam_settings->getEnableAutomaticMatching(),
-                    'enabledAutomaticMatchingFields' =>
-                    $aam_settings->getEnabledAutomaticMatchingFields(),
-                );
-                set_transient(
-                    FacebookPluginConfig::AAM_SETTINGS_KEY,
-                    $settings_as_array,
-                    $refresh_interval
-                );
-                self::$aam_settings = $aam_settings;
-            }
-        }
+        self::$aam_settings = self::aam_settings_cache()->get( self::get_fbl4b_pixel_id() );
     }
 
     /**

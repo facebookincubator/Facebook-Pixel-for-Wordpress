@@ -27,6 +27,9 @@ namespace FacebookPixelPlugin\FacebookAds\Object\ServerSide;
 use ArrayAccess;
 use FacebookPixelPlugin\FacebookAds\Api;
 use FacebookPixelPlugin\FacebookAds\ApiConfig;
+use FacebookPixelPlugin\FacebookAds\Http\Client;
+use FacebookPixelPlugin\FacebookAds\Http\Exception\ServerException;
+use FacebookPixelPlugin\FacebookAds\Http\RequestInterface;
 use FacebookPixelPlugin\FacebookAds\Object\AdsPixel;
 
 /**
@@ -94,6 +97,8 @@ class EventRequest implements ArrayAccess {
   protected $container = array();
 
   protected $http_client = null;
+
+  private $timeouts = null;
 
   protected $endpoint_request  = null;
 
@@ -277,15 +282,64 @@ class EventRequest implements ArrayAccess {
       return $this->defaultExecute();
   }
 
+  /**
+   * Overrides the connect and total timeout, in seconds, for this CAPI request.
+   * A smaller remaining storefront budget takes precedence, in milliseconds.
+   * The shared SDK client and its defaults are not modified.
+   *
+   * @return $this
+   */
+  public function setTimeouts(int $connect_timeout, int $total_timeout, ?int $remaining_ms = null) {
+    $this->timeouts = array(
+      CURLOPT_CONNECTTIMEOUT => $connect_timeout,
+      CURLOPT_TIMEOUT => $total_timeout,
+    );
+    if ($remaining_ms !== null && $remaining_ms < $total_timeout * 1000) {
+      // cURL applies the last timeout option. Keep only the finer limit.
+      unset($this->timeouts[CURLOPT_TIMEOUT]);
+      $this->timeouts[CURLOPT_TIMEOUT_MS] = max(1, $remaining_ms);
+    }
+    return $this;
+  }
+
   private function defaultExecute() {
     $fields = array();
     $normalized_param = $this->normalize();
-    $ads_pixel = new AdsPixel($this->container['pixel_id']);
+    $ads_pixel = $this->timeouts === null
+      ? new AdsPixel($this->container['pixel_id'])
+      : new AdsPixel($this->container['pixel_id'], null, $this->createBoundedApi());
     $response = $ads_pixel->createEvent(
       $fields,
       $normalized_param
     );
     return new EventResponse($response->exportAllData());
+  }
+
+  private function createBoundedApi() {
+    $client = new class extends Client {
+      public function sendRequest(RequestInterface $request) {
+        $response = parent::sendRequest($request);
+        $status = $response->getStatusCode();
+        // The default Client only throws for an error payload or invalid JSON.
+        if ($status < 200 || $status >= 300) {
+          $response->setBody('{"error":{"message":"Conversions API temporarily unavailable"}}');
+          throw new ServerException($response);
+        }
+        return $response;
+      }
+    };
+    $opts = $client->getAdapter()->getOpts();
+    if (isset($this->timeouts[CURLOPT_TIMEOUT_MS])) {
+      unset($opts[CURLOPT_TIMEOUT]);
+    }
+    foreach ($this->timeouts as $option => $value) {
+      $opts[$option] = $value;
+    }
+
+    $shared_api = Api::instance();
+    $api = new Api($client, $shared_api->getSession());
+    $api->setDefaultGraphVersion($shared_api->getDefaultGraphVersion());
+    return $api;
   }
 
   private function httpClientExecute($http_client) {
@@ -304,6 +358,12 @@ class EventRequest implements ArrayAccess {
       CURLOPT_HEADER => true,
       CURLOPT_CAINFO => Util::getCaBundlePath(),
     );
+    if ($this->timeouts !== null) {
+      if (isset($this->timeouts[CURLOPT_TIMEOUT_MS])) {
+        unset($curl_options[CURLOPT_TIMEOUT]);
+      }
+      $curl_options = $this->timeouts + $curl_options;
+    }
 
     $params = $this->normalize();
     if (HttpServiceClientConfig::getInstance()->getAccessToken() == null) {

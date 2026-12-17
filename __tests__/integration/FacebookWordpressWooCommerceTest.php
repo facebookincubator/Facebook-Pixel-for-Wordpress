@@ -72,11 +72,12 @@ final class FacebookWordpressWooCommerceTest extends FacebookWordpressTestBase {
      * @return void
      */
     private function mock_facebook_for_woocommerce( $active ) {
+        \WP_Mock::userFunction( 'is_multisite', array( 'return' => false ) );
         \WP_Mock::userFunction(
             'get_option',
             array(
                 'return' => $active
-                    ? array( 'facebook-for-woocommerce/facebook-for-woocommerce.php' )
+                    ? array( 'facebook-for-woocommerce-main/facebook-for-woocommerce.php' )
                     : array(),
             )
         );
@@ -158,15 +159,26 @@ final class FacebookWordpressWooCommerceTest extends FacebookWordpressTestBase {
 
         $term       = new \stdClass();
         $term->name = 'Dinosaurs';
-        \WP_Mock::userFunction( 'get_the_terms', array( 'return' => array( $term ) ) );
+        \WP_Mock::userFunction(
+            'get_the_terms',
+            array(
+                'args'   => array( 1, 'product_cat' ),
+                'return' => array( $term ),
+            )
+        );
     }
 
     /**
      * Mocks the string/encoding functions the event serialization touches.
      *
+     * @param bool $mock_pending Whether to mock the default empty pending purchase store.
      * @return void
      */
-    private function mock_wp_functions() {
+    private function mock_wp_functions( $mock_pending = true ) {
+        if ( $mock_pending ) {
+            \WP_Mock::userFunction( 'get_transient', array( 'return' => false ) );
+        }
+        \WP_Mock::userFunction( 'wp_salt', array( 'return' => 'synthetic-site-salt' ) );
         \WP_Mock::userFunction(
             'sanitize_text_field',
             array(
@@ -314,6 +326,95 @@ final class FacebookWordpressWooCommerceTest extends FacebookWordpressTestBase {
             'woocommerce',
             $event->getCustomData()->getCustomProperty( 'fb_integration_tracking' )
         );
+    }
+
+    /**
+     * Tests both hook orders and subsequent reloads: one CAPI event and one
+     * Pixel event, with the same ID, for the order.
+     *
+     * @param bool $payment_first Whether payment completes before the thank-you page.
+     * @dataProvider purchaseHookOrderProvider
+     * @return void
+     */
+    public function testPurchaseIsTrackedOncePerChannel( $payment_first ) {
+        self::mockIsInternalUser( false );
+        self::mockFacebookWordpressOptions();
+        $this->mock_woocommerce_store();
+        $this->mock_wp_functions();
+
+        $integration = $this->make_integration();
+        if ( $payment_first ) {
+            $integration->track_payment_complete_event( 1 );
+            $this->assertEmpty( $this->enqueued_events );
+        }
+        $integration->track_purchase_event( 1 );
+        $integration->track_payment_complete_event( 1 );
+        $integration->track_purchase_event( 1 );
+
+        $this->assertCount( 1, $this->captured_events );
+        $this->assertCount( 1, $this->enqueued_events );
+        $id = $this->captured_events[0]->getEventId();
+        $this->assertStringStartsWith( 'wc_purchase_', $id );
+        $this->assertSame( $id, $this->enqueued_events[0]->getEventId() );
+    }
+
+    /**
+     * Orders in which the gateway and page hooks can fire.
+     *
+     * @return array
+     */
+    public function purchaseHookOrderProvider() {
+        return array(
+            'payment callback first' => array( true ),
+            'thank-you page first'   => array( false ),
+        );
+    }
+
+    /**
+     * A held Purchase stays eligible until consent release acknowledges it.
+     *
+     * @return void
+     */
+    public function testHeldPurchaseIsMarkedOnlyAfterRelease() {
+        self::mockIsInternalUser( false );
+        self::mockFacebookWordpressOptions();
+        $this->mock_woocommerce_store();
+        $this->mock_wp_functions( false );
+        \WP_Mock::userFunction( 'wp_doing_ajax', array( 'return' => false ) );
+        \WP_Mock::onFilter( 'facebook_signals_held' )->with( false )->reply( true );
+        define( 'DONOTCACHEPAGE', true );
+
+        $pending = array();
+        \WP_Mock::userFunction( 'set_transient', array( 'return' => function ( $key, $value ) use ( &$pending ) {
+            $pending[ $key ] = $value;
+            return true;
+        } ) );
+        \WP_Mock::userFunction( 'get_transient', array( 'return' => function ( $key ) use ( &$pending ) {
+            return $pending[ $key ] ?? false;
+        } ) );
+        \WP_Mock::userFunction( 'delete_transient', array( 'return' => function ( $key ) use ( &$pending ) {
+            unset( $pending[ $key ] );
+            return true;
+        } ) );
+        $signals = \Mockery::mock( \FacebookPixelPlugin\Core\FacebookTrackingFacade::class )->makePartial();
+        $signals->shouldReceive( 'track_server_event' )->twice()->andReturn( null );
+        $signals->shouldReceive( 'track_inline_browser_event' )->twice()->andReturnUsing( function ( $event ) {
+            $this->enqueued_events[] = $event;
+        } );
+        $integration = new FacebookWordpressWooCommerce( $signals );
+
+        $integration->track_purchase_event( 1 );
+        $integration->track_purchase_event( 1 );
+        $this->assertCount( 2, $this->enqueued_events );
+        $id = $this->enqueued_events[0]->getEventId();
+        $this->assertSame( $id, $this->enqueued_events[1]->getEventId() );
+        $this->assertSame( array( 'fbpix_pending_' . $id => 1 ), $pending );
+
+        $integration->mark_released_purchase_event( $id );
+        $integration->track_purchase_event( 1 );
+        $integration->track_payment_complete_event( 1 );
+        $this->assertCount( 2, $this->enqueued_events );
+        $this->assertEmpty( $pending );
     }
 
     /**

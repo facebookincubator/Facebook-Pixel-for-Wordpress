@@ -25,7 +25,8 @@ use Exception;
 
 defined( 'ABSPATH' ) || die( 'Direct access not allowed' );
 
-use FacebookPixelPlugin\Core\ServerEventFactory;
+use FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event;
+use FacebookPixelPlugin\Utils\WordPressUtils;
 
 /**
  * Tracking facade for the signals subsystem.
@@ -124,8 +125,8 @@ class FacebookTrackingFacade {
         $this->agent_string = $agent_string;
         $this->pixel_id     = $active_pixel_id;
 
-        $this->capi  = new Capi( new CircuitBreakerAwareSyncCapiSender( new Logger() ), new AsyncCapiSender() );
-        $this->pixel = new Pixel( $this->agent_string, $this->pixel_id );
+        $this->capi  = new Capi( new CircuitBreakerAwareSyncCapiSender( new Logger(), '', CapiRetryQueue::create() ), new AsyncCapiSender() );
+        $this->pixel = new Pixel();
     }
 
     /**
@@ -196,31 +197,38 @@ class FacebookTrackingFacade {
     }
 
     /**
-     * Sends the event to CAPI for the given server mode. When signals are held
-     * on a front-end request the event is queued for later release instead.
+     * Sends one event or a flat batch to CAPI for the given server mode. When
+     * signals are held on a front-end request, each event is queued instead.
+     * Cache warmups are not a visitor action and must not send CAPI.
      *
-     * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event  The event.
-     * @param string                                                   $server SERVER_SYNC, SERVER_ASYNC or SERVER_NONE.
+     * @param Event|Event[] $event  The event or batch.
+     * @param string        $server SERVER_SYNC, SERVER_ASYNC or SERVER_NONE.
      * @throws \Exception When the server delivery mode is not supported.
-     * @return void
+     * @return array|null The CAPI result if sent synchronously, otherwise null.
      */
     public function track_server_event( $event, $server = self::SERVER_SYNC ) {
         if ( ! $this->is_enabled() ) {
             return;
         }
 
-        if ( self::SERVER_NONE === $server ) {
+        if ( self::SERVER_NONE === $server || WordPressUtils::is_cache_preload_request() ) {
             return;
         }
+        $events = is_array( $event ) ? array_values( $event ) : array( $event );
+        if ( empty( $events ) ) {
+            return;
+        }
+
         if ( FacebookSignalState::should_suppress_frontend_send() ) {
-            FacebookSignalState::queue_event( $event );
+            foreach ( $events as $server_event ) {
+                FacebookSignalState::queue_event( $server_event );
+            }
         } else {
             switch ( $server ) {
                 case self::SERVER_SYNC:
-                    $this->capi->send( array( $event ), Capi::CAPI_SYNC );
-                    break;
+                    return $this->capi->send( $events, Capi::CAPI_SYNC );
                 case self::SERVER_ASYNC:
-                    $this->capi->send( array( $event ), Capi::CAPI_ASYNC );
+                    $this->capi->send( $events, Capi::CAPI_ASYNC );
                     break;
                 default:
                     throw new \Exception( esc_html( $server ) . ' is not implemented' );
@@ -256,26 +264,14 @@ class FacebookTrackingFacade {
     }
 
     /**
-     * Generates the browser Pixel script for an event: the queue script when
-     * signals are held, otherwise the normal fbq() script.
+     * Generates the Pixel script that checks consent in the browser.
      *
      * @param \FacebookPixelPlugin\FacebookAds\Object\ServerSide\Event $event              The event.
      * @param bool                                                     $include_script_tag Whether to wrap the code in a <script> element.
      * @return string The generated Pixel script.
      */
     public function generate_pixel_code( $event, $include_script_tag ) {
-
-        if ( FacebookSignalState::is_held() ) {
-            return $this->pixel->generate_queue_script_for_event(
-                $event,
-                $include_script_tag
-            );
-        } else {
-            return $this->pixel->generate_script_for_event(
-                $event,
-                $include_script_tag
-            );
-        }
+        return $this->pixel->generate_script_for_event( $event, $include_script_tag );
     }
 
     /**

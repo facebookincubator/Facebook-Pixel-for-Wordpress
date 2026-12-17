@@ -60,14 +60,17 @@ final class MockFormFieldMappingStore implements FormFieldMappingStore {
     }
 
     /**
-     * Persists the full mapping store.
+     * Applies a change to the in-memory store.
      *
-     * @param array $store The full mapping store.
+     * @param callable $change Receives the current store and returns the updated store.
      * @return bool
      */
-    public function write( $store ) {
-        ++$this->writes;
-        $this->data = $store;
+    public function mutate( callable $change ) {
+        $updated = $change( $this->data );
+        if ( $updated !== $this->data ) {
+            ++$this->writes;
+            $this->data = $updated;
+        }
         return true;
     }
 }

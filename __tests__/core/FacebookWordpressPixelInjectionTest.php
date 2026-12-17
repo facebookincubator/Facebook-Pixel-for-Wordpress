@@ -144,6 +144,17 @@ final class FacebookWordpressPixelInjectionTest extends FacebookWordpressTestBas
   }
 
   /**
+   * A consent-managed site cannot send a noscript PageView, even when the
+   * copy being cached was rendered when Marketing was already allowed.
+   */
+  public function testOmitsNoscriptPixelWhenBrowserConsentIsRequired() {
+    FacebookPixel::set_pixel_id( '1234' );
+    \WP_Mock::onFilter( 'facebook_signals_require_browser_consent' )->with( false )->reply( true );
+    $this->expectOutputString( '' );
+    ( new FacebookWordpressPixelInjection() )->inject_pixel_noscript_code();
+  }
+
+  /**
    * Tests that held injection includes the gating bootstrap and held init.
    *
    * @return void

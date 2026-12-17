@@ -54,6 +54,7 @@ use FacebookPixelPlugin\Core\FacebookWordpressSettingsRecorder;
 use FacebookPixelPlugin\Core\FormFieldMappingReview;
 use FacebookPixelPlugin\Core\ReleaseSignalsAjax;
 use FacebookPixelPlugin\Core\FacebookParamBuilder;
+use FacebookPixelPlugin\Core\CapiRetryQueue;
 use FacebookPixelPlugin\Core\FacebookTrackingFacade;
 use FacebookPixelPlugin\Core\ServerEventAsyncTask;
 use FacebookPixelPlugin\Integration\TrackableLeadFormIntegrationBase;
@@ -93,6 +94,7 @@ class FacebookForWordpress {
     );
 
     $this->tracking_facade->initialize();
+    CapiRetryQueue::create()->register();
     $tracking_facade = $this->tracking_facade;
 
     // Initialize the third-party plugin integrations.
@@ -197,9 +199,14 @@ class FacebookForWordpress {
             'facebook_for_wordpress_integrations',
             self::INTEGRATIONS
         );
+        $has_pixel = ! empty( $tracking_facade->pixel_id );
         foreach ( $integrations as $integration_class ) {
             $integration = new $integration_class( $tracking_facade );
-            $integration->initialize();
+            // Keep field-mapping settings available, but do not install public
+            // tracking hooks or AJAX listeners without the Pixel base code.
+            if ( $has_pixel ) {
+                $integration->initialize();
+            }
             $this->integrations[] = $integration;
         }
     }
@@ -301,5 +308,7 @@ add_action(
     'before_woocommerce_init',
     array( '\\FacebookPixelPlugin\\FacebookForWordpress', 'declare_hpos_compatibility' )
 );
+
+register_deactivation_hook( __FILE__, array( CapiRetryQueue::class, 'deactivate' ) );
 
 new FacebookForWordpress();

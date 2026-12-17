@@ -236,17 +236,22 @@ class FormFieldMapper {
         }
 
         $integration_name = (string) $integration_name;
-        $all              = $this->get_all();
-        if ( ! isset( $all[ $integration_name ] ) || ! is_array( $all[ $integration_name ] ) ) {
-            $all[ $integration_name ] = array();
-        }
-        $all[ $integration_name ][ (string) $form_id ] = array(
+        $form_id          = (string) $form_id;
+        $entry            = array(
             'form_title' => (string) $form_title,
             'rejected'   => $rejected,
             'fields'     => $fields,
         );
 
-        return $this->store->write( $all );
+        return $this->store->mutate(
+            static function ( array $all ) use ( $integration_name, $form_id, $entry ) {
+                if ( ! isset( $all[ $integration_name ] ) || ! is_array( $all[ $integration_name ] ) ) {
+                    $all[ $integration_name ] = array();
+                }
+                $all[ $integration_name ][ $form_id ] = $entry;
+                return $all;
+            }
+        );
     }
 
     /**
@@ -259,17 +264,19 @@ class FormFieldMapper {
     public function delete_form_mapping( $integration_name, $form_id ) {
         $integration_name = (string) $integration_name;
         $form_id          = (string) $form_id;
-        $all              = $this->get_all();
 
-        if ( ! isset( $all[ $integration_name ][ $form_id ] ) ) {
-            return true;
-        }
+        return $this->store->mutate(
+            static function ( array $all ) use ( $integration_name, $form_id ) {
+                if ( ! isset( $all[ $integration_name ][ $form_id ] ) ) {
+                    return $all;
+                }
 
-        unset( $all[ $integration_name ][ $form_id ] );
-        if ( empty( $all[ $integration_name ] ) ) {
-            unset( $all[ $integration_name ] );
-        }
-
-        return $this->store->write( $all );
+                unset( $all[ $integration_name ][ $form_id ] );
+                if ( empty( $all[ $integration_name ] ) ) {
+                    unset( $all[ $integration_name ] );
+                }
+                return $all;
+            }
+        );
     }
 }

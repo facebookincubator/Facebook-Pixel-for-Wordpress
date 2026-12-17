@@ -11,6 +11,8 @@ window.FacebookSignal = window.FacebookSignal || {
   _releasePromise: null,
   _holdGeneration: 0,
   _requestedState: null,
+  _consentProvider: null,
+  _nonce: null,
   _pixelInitialized: false,
   _pixelId: null,
   _pixelUserInfo: {},
@@ -42,14 +44,45 @@ window.FacebookSignal = window.FacebookSignal || {
     return null;
   },
 
+  // CMP bridges register this before the inline Pixel initialization.
+  setConsentProvider: function (provider) {
+    this._consentProvider = provider;
+  },
+
+  _isConsentDenied: function () {
+    if (typeof this._consentProvider !== 'function') {
+      return this._config.requiresConsent === true;
+    }
+    try {
+      return this._consentProvider() !== true;
+    } catch (e) {
+      return true;
+    }
+  },
+
+  _holdIfConsentDenied: function () {
+    if (!this._held && this._isConsentDenied()) {
+      this.hold();
+    }
+  },
+
   init: function (config) {
     this._config = config || {};
-    this._attribution = this._config.attribution || {};
 
-    // Read cookie directly so cached pages resolve the correct held/active
-    // state even when PHP rendered held: false.
+    // A configured CMP's current browser choice wins over both the derived
+    // state cookie and any default embedded in cached HTML.
     var cookieState = this._readCookie('wc_facebook_signals_state');
-    this._held = cookieState ? cookieState === 'held' : !!this._config.held;
+    if (this._consentProvider || this._config.requiresConsent === true) {
+      this._held = this._isConsentDenied();
+      var state = this._held ? 'held' : 'active';
+      if (cookieState !== state) {
+        this._setStateCookie(state);
+      }
+    } else {
+      this._held =
+        cookieState === 'held' ||
+        (cookieState !== 'active' && !!this._config.held);
+    }
 
     // Sync consent immediately so fbevents.js obeys the current state.
     if (typeof fbq === 'function') {
@@ -84,6 +117,9 @@ window.FacebookSignal = window.FacebookSignal || {
   // granting consent. Pages no cache stores carry no generation time and are
   // never stale.
   isStalePage: function () {
+    if (this._config.cacheWarmup === true) {
+      return true;
+    }
     var generatedAt = this._config.generatedAt;
     var staleAfter = this._config.staleAfter;
     if (!generatedAt || typeof staleAfter !== 'number') {
@@ -136,6 +172,7 @@ window.FacebookSignal = window.FacebookSignal || {
     if (this._pixelOptions.agent) {
       this._pixelOptions.agent = this.tagAgent(this._pixelOptions.agent);
     }
+    this._holdIfConsentDenied();
     if (!this._held) {
       this._runPixelInit();
     }
@@ -227,6 +264,7 @@ window.FacebookSignal = window.FacebookSignal || {
       return;
     }
 
+    this._holdIfConsentDenied();
     var originalId = eventData.event_id || null;
     if (originalId && this._seenEventIds[originalId]) {
       return;
@@ -242,6 +280,7 @@ window.FacebookSignal = window.FacebookSignal || {
     var method =
       eventData.method || (eventData.is_custom ? 'trackCustom' : 'track');
 
+    var stale = shared && this.isStalePage();
     if (!this._held) {
       if (originalId) {
         this._rememberEventId(originalId, !shared);
@@ -250,12 +289,12 @@ window.FacebookSignal = window.FacebookSignal || {
         eventData.event_name,
         eventData.custom_data || {},
         method,
-        shared ? null : originalId,
+        !shared || (eventData.fresh_event_id === true && !stale)
+          ? originalId
+          : null,
       );
       return;
     }
-
-    var stale = shared && this.isStalePage();
 
     // The queued copy is this visitor's own, so the caller's object is left
     // alone. The release endpoint sends the queued id to the Conversions API
@@ -282,7 +321,9 @@ window.FacebookSignal = window.FacebookSignal || {
 
     var idToMark = originalId || eventData.event_id;
     if (idToMark) {
-      this._rememberEventId(idToMark, !shared && !!originalId);
+      // Held events have not fired. Keep the same-page guard, but allow a
+      // private page with a stable id to requeue after a reload before consent.
+      this._rememberEventId(idToMark, false);
     }
   },
 
@@ -349,6 +390,7 @@ window.FacebookSignal = window.FacebookSignal || {
     // remembered across page loads and are dropped on a stale copy.
     var shared = cacheable !== false;
 
+    this._holdIfConsentDenied();
     if (this._held) {
       this.queueEvent({
         event_name: name,
@@ -402,25 +444,100 @@ window.FacebookSignal = window.FacebookSignal || {
       ';path=/;SameSite=Lax';
   },
 
+  _post: function (url, headers, body, onResponse) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', url, true);
+      for (var name in headers) {
+        xhr.setRequestHeader(name, headers[name]);
+      }
+      xhr.onload = function () {
+        if (onResponse) {
+          onResponse();
+        }
+        var response;
+        try {
+          response = JSON.parse(xhr.responseText);
+        } catch (e) {}
+        if (
+          xhr.status >= 200 &&
+          xhr.status < 300 &&
+          response &&
+          response.success === true
+        ) {
+          resolve(response);
+          return;
+        }
+        var error = new Error('Signals AJAX failed: ' + xhr.status);
+        error.invalidNonce =
+          xhr.status === 403 &&
+          response &&
+          response.success === false &&
+          response.data &&
+          response.data.code === 'invalid_nonce';
+        reject(error);
+      };
+      xhr.onerror = function () {
+        reject(new Error('Network error'));
+      };
+      xhr.send(body);
+    });
+  },
+
+  _withNonceRetry: function (send, isCurrent, onResponse) {
+    var self = this;
+    var config = window.facebookSignalConfig || {};
+    var nonce = self._nonce || config.signalsNonce || '';
+    return send(nonce).catch(function (error) {
+      if (!error.invalidNonce || !config.nonceAction || !isCurrent()) {
+        throw error;
+      }
+      var url = new URL(config.ajaxUrl, window.location.href);
+      if (url.origin !== window.location.origin) {
+        throw error;
+      }
+      return self
+        ._post(
+          url.href,
+          {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-FBPix-Nonce-Refresh': '1',
+            'Cache-Control': 'no-cache',
+          },
+          'action=' + encodeURIComponent(config.nonceAction),
+          onResponse,
+        )
+        .then(function (response) {
+          var fresh = response.data && response.data.nonce;
+          if (typeof fresh !== 'string' || !fresh || !isCurrent()) {
+            throw error;
+          }
+          self._nonce = fresh;
+          // Do not run the retry handler again if this second attempt fails.
+          return send(fresh);
+        });
+    });
+  },
+
   release: function () {
     var self = this;
 
-    if (!self._held || !self._config.ajaxUrl) {
+    if (self._isConsentDenied()) {
+      return Promise.reject(new Error('Browser consent is not granted'));
+    }
+    if (!self._held) {
       return Promise.resolve({ success: true, data: { sent_count: 0 } });
     }
+    if (!self._config.ajaxUrl) {
+      return Promise.reject(new Error('Signal release is not configured'));
+    }
 
-    // Releasing records the active state itself, as hold() records held, so
-    // the latest call decides the state and callers need not write the cookie
-    // first. A hold that lands while this release is in flight bumps the
-    // generation, and the response is then discarded.
     self._requestedState = 'active';
     self._setStateCookie('active');
 
     if (self._releasing) {
-      // A release is already in flight. Run this one once it settles, unless
-      // a hold arrives in between. Otherwise a release requested after a
-      // withdrawal would be dropped while the older response is discarded,
-      // leaving the page held for good.
+      // Preserve a release requested after withdrawal, but do not replay one
+      // superseded by a newer hold.
       var requestedAt = self._holdGeneration;
       var rerun = function () {
         if (self._holdGeneration !== requestedAt) {
@@ -434,79 +551,79 @@ window.FacebookSignal = window.FacebookSignal || {
     self._releasing = true;
     var generation = self._holdGeneration;
     var postedEvents = self._queue.slice();
+    var isCurrent = function () {
+      return self._holdGeneration === generation && !self._isConsentDenied();
+    };
+    var url =
+      self._config.ajaxUrl +
+      (self._config.ajaxUrl.indexOf('?') === -1 ? '?' : '&') +
+      'action=' +
+      encodeURIComponent(self._config.releaseAction);
 
-    self._releasePromise = new Promise(function (resolve, reject) {
-      var xhr = new XMLHttpRequest();
-      var url =
-        self._config.ajaxUrl +
-        (self._config.ajaxUrl.indexOf('?') === -1 ? '?' : '&') +
-        'action=' +
-        encodeURIComponent(self._config.releaseAction);
+    var repairCookie = function () {
+      // A CMP bridge can respond with the state it saw on request, even on
+      // the nonce refresh. Restore the latest state after any stale response.
+      if (self._holdGeneration !== generation && self._requestedState) {
+        self._setStateCookie(self._requestedState);
+      }
+    };
 
-      xhr.open('POST', url, true);
-      xhr.setRequestHeader('Content-Type', 'application/json');
-      xhr.onload = function () {
-        // A CMP bridge runs on this request too and may answer with a
-        // Set-Cookie for the state it saw when the request was made. If a
-        // hold happened since, that cookie is stale: put the latest requested
-        // state back before anything reads it. That is `held`, or `active`
-        // again if a newer release has been queued behind this request.
-        if (self._holdGeneration !== generation && self._requestedState) {
-          self._setStateCookie(self._requestedState);
-        }
-
-        if (xhr.status < 200 || xhr.status >= 300) {
-          self._releasing = false;
-          reject(new Error('Release AJAX failed: ' + xhr.status));
-          return;
-        }
-
-        try {
-          var response = JSON.parse(xhr.responseText);
-          if (self._holdGeneration !== generation) {
-            // Signals were held while this release was in flight. The server
-            // has already sent the events it lists, so forget those, but
-            // leave the browser held: no consent grant, no replay.
-            self._discardPostedEvents(postedEvents, response.data || {});
-            self._releasing = false;
-            resolve(response);
-            return;
-          }
+    self._releasePromise = self
+      ._withNonceRetry(
+        function (nonce) {
+          var attribution = self.isStalePage()
+            ? {}
+            : self._config.attribution || {};
+          return self._post(
+            url,
+            {
+              'Content-Type': 'application/json',
+              'X-FBPix-Signals-Nonce': nonce,
+            },
+            JSON.stringify({
+              events: postedEvents.map(self._withEventAge, self),
+              fbclid: self._fbclid,
+              fbp: self._readCookie('_fbp') || attribution.fbp || null,
+              fbc: self._readCookie('_fbc') || attribution.fbc || null,
+            }),
+            repairCookie,
+          );
+        },
+        isCurrent,
+        repairCookie,
+      )
+      .then(function (response) {
+        if (isCurrent()) {
           self._handleReleaseResponse(response.data || {});
-          self._releasing = false;
-          resolve(response);
-        } catch (error) {
-          self._releasing = false;
-          reject(error);
+        } else {
+          self._discardPostedEvents(postedEvents, response.data || {});
+          if (self._holdGeneration === generation) {
+            self.hold();
+          }
         }
-      };
-      xhr.onerror = function () {
         self._releasing = false;
-        reject(new Error('Network error'));
-      };
-      var attribution = self._config.attribution || {};
-      xhr.send(
-        JSON.stringify({
-          // The snapshot, so a discarded response drops exactly what was posted,
-          // each copy carrying its age for the server clock.
-          events: postedEvents.map(self._withEventAge, self),
-          fbclid: self._fbclid,
-          fbp: self._readCookie('_fbp') || attribution.fbp || null,
-          fbc: self._readCookie('_fbc') || attribution.fbc || null,
-        }),
-      );
-    });
+        return response;
+      })
+      .catch(function (error) {
+        self._releasing = false;
+        if (self._holdGeneration === generation) {
+          self._requestedState = 'held';
+          self._setStateCookie('held');
+        }
+        throw error;
+      });
 
     return self._releasePromise;
   },
 
   _discardPostedEvents: function (postedEvents, data) {
-    // Drop only what the server says it sent. It caps and filters the batch,
-    // so a count would also drop events that never went out. With no id list,
-    // keep everything: a resend is deduplicated by event_id, a lost event is
-    // not recoverable.
+    // Drop only what the server sent or durably queued. A count would
+    // also drop events the server capped, filtered, or did not accept.
     var sentIds =
       data && Array.isArray(data.sent_event_ids) ? data.sent_event_ids : [];
+    if (data && Array.isArray(data.deferred_event_ids)) {
+      sentIds = sentIds.concat(data.deferred_event_ids);
+    }
     if (!sentIds.length) {
       return;
     }
@@ -521,8 +638,9 @@ window.FacebookSignal = window.FacebookSignal || {
 
   _handleReleaseResponse: function (data) {
     var attr = this._config.attribution || {};
-    var fbpValue = data.fbp || attr.fbp;
-    var fbcValue = data.fbc || attr.fbc;
+    var stale = this.isStalePage();
+    var fbpValue = data.fbp || (!stale && attr.fbp);
+    var fbcValue = data.fbc || (!stale && attr.fbc);
 
     if (fbpValue) {
       var fbpCookie =
@@ -566,6 +684,9 @@ window.FacebookSignal = window.FacebookSignal || {
     // after fbq loads initializes the Pixel and flushes them.
     for (var i = 0; i < this._queue.length; i++) {
       var queuedEvent = this._queue[i];
+      if (queuedEvent.cacheable === false && queuedEvent.event_id) {
+        this._rememberEventId(queuedEvent.event_id, true);
+      }
       var trackMethod =
         queuedEvent.method || (queuedEvent.is_custom ? 'trackCustom' : 'track');
       this._fireOrQueuePixelEvent(
@@ -588,7 +709,6 @@ window.fbwcsignal = window.fbwcsignal || {};
   var cookieName = signalConfig.cookieName || '';
   var ajaxUrl = signalConfig.ajaxUrl || '';
   var signalsAction = signalConfig.signalsAction || '';
-  var signalsNonce = signalConfig.signalsNonce || '';
 
   function setCookie(value) {
     var expires = new Date();
@@ -624,78 +744,73 @@ window.fbwcsignal = window.fbwcsignal || {};
     latestState = normalizedState;
     setCookie(normalizedState);
 
-    return new Promise(function (resolve, reject) {
-      var xhr = new XMLHttpRequest();
-      xhr.open('POST', ajaxUrl, true);
-      xhr.setRequestHeader(
-        'Content-Type',
-        'application/x-www-form-urlencoded; charset=UTF-8',
+    var signal = window.FacebookSignal;
+    var isCurrent = function () {
+      return (
+        sequence === latestRequest &&
+        (normalizedState === 'held' || !signal._isConsentDenied())
       );
-      xhr.onload = function () {
-        // A newer state was requested while this request was in flight. The
-        // browser has just applied this response's Set-Cookie, so put the
-        // newer state back before anything reads the cookie.
-        if (sequence !== latestRequest && latestState) {
-          setCookie(latestState);
+    };
+    var repairCookie = function () {
+      // The browser has already applied the response Set-Cookie.
+      if (sequence !== latestRequest && latestState) {
+        setCookie(latestState);
+      }
+    };
+    return signal
+      ._withNonceRetry(
+        function (nonce) {
+          return signal._post(
+            ajaxUrl,
+            {
+              'Content-Type':
+                'application/x-www-form-urlencoded; charset=UTF-8',
+            },
+            'action=' +
+              encodeURIComponent(signalsAction) +
+              '&security=' +
+              encodeURIComponent(nonce) +
+              '&state=' +
+              encodeURIComponent(normalizedState),
+            repairCookie,
+          );
+        },
+        isCurrent,
+        repairCookie,
+      )
+      .catch(function (error) {
+        if (
+          sequence === latestRequest &&
+          normalizedState === 'active' &&
+          signal._held
+        ) {
+          latestState = 'held';
+          setCookie('held');
         }
-
-        if (xhr.status < 200 || xhr.status >= 300) {
-          reject(new Error('Signals AJAX failed: ' + xhr.status));
-          return;
-        }
-
-        try {
-          resolve(JSON.parse(xhr.responseText));
-        } catch (error) {
-          reject(error);
-        }
-      };
-      xhr.onerror = function () {
-        reject(new Error('Network error'));
-      };
-      xhr.send(
-        'action=' +
-          encodeURIComponent(signalsAction) +
-          '&security=' +
-          encodeURIComponent(signalsNonce) +
-          '&state=' +
-          encodeURIComponent(normalizedState),
-      );
-    });
+        throw error;
+      });
   }
 
   api.hold = function () {
-    // Revoke browser consent right away, before the state update round-trip,
-    // so nothing fires in the meantime and a release that is still in flight
-    // is discarded when it returns.
-    if (
-      window.FacebookSignal &&
-      typeof window.FacebookSignal.hold === 'function'
-    ) {
-      window.FacebookSignal.hold();
-    }
+    window.FacebookSignal.hold();
     return updateState('held');
   };
 
   api.release = function () {
-    // Remember which hold generation this release belongs to. A hold that
-    // lands while the state update is in flight bumps it, and the queue must
-    // then stay where it is.
-    var generation = window.FacebookSignal
-      ? window.FacebookSignal._holdGeneration
-      : null;
-
+    var signal = window.FacebookSignal;
+    if (signal._isConsentDenied()) {
+      return Promise.reject(new Error('Browser consent is not granted'));
+    }
+    var generation = signal._holdGeneration;
     return updateState('active').then(function (response) {
-      if (!window.FacebookSignal || !window.FacebookSignal._held) {
+      if (!signal._held || signal._holdGeneration !== generation) {
         return response;
       }
-      if (
-        generation !== null &&
-        window.FacebookSignal._holdGeneration !== generation
-      ) {
+      if (signal._isConsentDenied()) {
+        signal.hold();
         return response;
       }
-      return window.FacebookSignal.release().then(function () {
+      return signal.release().then(function () {
         return response;
       });
     });

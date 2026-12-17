@@ -47,10 +47,10 @@ final class FormFieldDiscoveryTest extends FacebookWordpressTestBase {
      * @return \FacebookPixelPlugin\Integration\TrackableLeadFormIntegrationBase
      */
     private function make( $class, array $mappings = array() ) {
-        // The plugins are installed, so tracking is set up for them.
-        $this->install_plugin_files(
+        // The plugins are active, so tracking is set up for them.
+        $this->mock_active_plugins(
             array(
-                FacebookWordpressContactForm7::PLUGIN_FILE,
+                'contact-form-7-main/wp-contact-form-7.php',
                 FacebookWordpressWPForms::PLUGIN_FILE,
                 FacebookWordpressNinjaForms::PLUGIN_FILE,
                 FacebookWordpressFormidableForm::PLUGIN_FILE,
@@ -483,9 +483,8 @@ final class FormFieldDiscoveryTest extends FacebookWordpressTestBase {
     }
 
     /**
-     * The suggestion is what automatic detection sends: when several fields
-     * qualify for a parameter the last one wins, and a full name field still
-     * supplies the last name after a later first name field.
+     * First-match suggestions select the initial full name and email, so
+     * saving the suggestion does not select the later alternatives.
      *
      * @return void
      */
@@ -511,8 +510,7 @@ final class FormFieldDiscoveryTest extends FacebookWordpressTestBase {
         $this->assertSame(
             array(
                 '1' => 'full_name',
-                '3' => 'first_name',
-                '4' => 'email',
+                '2' => 'email',
             ),
             $suggested
         );
@@ -525,9 +523,30 @@ final class FormFieldDiscoveryTest extends FacebookWordpressTestBase {
         ksort( $automatic );
         ksort( $mapped );
         $this->assertSame( $automatic, $mapped );
-        $this->assertSame( 'work@s2s.com', $mapped['email'] );
-        $this->assertSame( 'Ash', $mapped['first_name'] );
+        $this->assertSame( 'home@s2s.com', $mapped['email'] );
+        $this->assertSame( 'Pika', $mapped['first_name'] );
         $this->assertSame( 'Chu', $mapped['last_name'] );
+    }
+
+    /**
+     * A later full-name suggestion would overwrite the earlier first name
+     * when saved, so leave it for the reviewer to choose.
+     *
+     * @return void
+     */
+    public function testSuggestionDoesNotOverwriteEarlierMatchWithACompoundField() {
+        $this->mock_ninja_forms(
+            array(
+                array( 1, 'firstname_1', 'firstname', 'First name' ),
+                array( 2, 'name_2', 'textbox', 'Full name' ),
+                array( 3, 'lastname_3', 'lastname', 'Last name' ),
+            )
+        );
+
+        $this->assertSame(
+            array( '1' => 'first_name', '3' => 'last_name' ),
+            $this->make( FacebookWordpressNinjaForms::class )->suggest_field_mapping( '2' )
+        );
     }
 
     /**
@@ -707,13 +726,11 @@ final class FormFieldDiscoveryTest extends FacebookWordpressTestBase {
     }
 
     /**
-     * A suggestion uses each target once, for the field automatic detection
-     * sends it from: the last of several email fields, and the last of
-     * several name fields.
+     * A suggestion uses each target once, for the first matching field.
      *
      * @return void
      */
-    public function testSuggestionUsesEachTargetOnceForTheLastField() {
+    public function testSuggestionUsesEachTargetOnceForTheFirstField() {
         $form = \Mockery::mock();
         $form->shouldReceive( 'scan_form_tags' )->andReturn(
             array(
@@ -727,8 +744,8 @@ final class FormFieldDiscoveryTest extends FacebookWordpressTestBase {
 
         $this->assertSame(
             array(
-                'other-email'  => 'email',
-                'company-name' => 'full_name',
+                'your-name'  => 'full_name',
+                'your-email' => 'email',
             ),
             $this->make( FacebookWordpressContactForm7::class )->suggest_field_mapping( '1' )
         );
